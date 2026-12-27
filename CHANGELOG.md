@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show AGY tool activity and failures live in Pi Projects threads, separate from the final report.
+
 ## [0.2.0-beta.1] - 2026-12-27
 
 First public beta.

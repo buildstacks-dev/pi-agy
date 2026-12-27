@@ -98,31 +98,66 @@ export default function agyExtension(pi: ExtensionAPI) {
     turn = undefined;
     const { signal } = options;
     const abort = () => client?.cancel();
-    const block = { type: 'text' as const, text: '' };
     let events = Promise.resolve();
-    let started = false;
     let ended = false;
+    let text: { type: 'text'; text: string } | undefined;
     const endText = () => {
-      if (started && !ended) stream.push({ type: 'text_end', contentIndex: 0, content: block.text, partial: message });
+      if (!text) return;
+      stream.push({ type: 'text_end', contentIndex: message.content.length - 1, content: text.text, partial: message });
+      text = undefined;
+    };
+    // Projects appends deltas by contentIndex. Give each call its own line so
+    // even a late failure can mark the original call without repeating it.
+    const calls = new Map<string, number>();
+    const open = new Set<number>();
+    const endCall = (contentIndex: number, failed = false) => {
+      const block = message.content[contentIndex];
+      if (block.type !== 'thinking' || !open.delete(contentIndex)) return;
+      if (failed) {
+        const delta = ' (failed)';
+        block.thinking += delta;
+        stream.push({ type: 'thinking_delta', contentIndex, delta, partial: message });
+      }
+      stream.push({ type: 'thinking_end', contentIndex, content: block.thinking, partial: message });
+    };
+    const endBlocks = () => {
       ended = true;
+      endText();
+      for (const index of open) endCall(index);
     };
     const update = (data: Packet) => {
       events = events.then(async () => {
         await options.onProviderStreamEvent?.(data, model);
         if (ended || signal?.aborted) return;
         if (data.sessionUpdate === 'tool_call' || data.sessionUpdate === 'tool_call_update') {
-          const title = clean(String(data.title ?? data.name ?? data.kind ?? 'tool')).replaceAll('\n', ' ').slice(0, 100);
-          ctx?.ui.setWorkingMessage(`AGY · ${title}`);
+          const id = data.toolCallId;
+          let contentIndex = calls.get(id);
+          if (contentIndex === undefined) {
+            const label = data.title === data.rawInput?.CommandLine ? undefined : data.title;
+            const title = clean(String(label ?? data.name ?? data.kind ?? 'tool')).replace(/[\n\u2028\u2029]/g, ' ').slice(0, 100);
+            const delta = `AGY · ${title.trim() || 'tool'}`;
+            ctx?.ui.setWorkingMessage(delta);
+            endText();
+            const block = { type: 'thinking' as const, thinking: '' };
+            contentIndex = message.content.push(block) - 1;
+            calls.set(id, contentIndex);
+            open.add(contentIndex);
+            stream.push({ type: 'thinking_start', contentIndex, partial: message });
+            block.thinking = delta;
+            stream.push({ type: 'thinking_delta', contentIndex, delta, partial: message });
+          }
+          if (data.status === 'completed' || data.status === 'failed') endCall(contentIndex, data.status === 'failed');
+          return;
         }
         if (data.sessionUpdate !== 'agent_message_chunk' || data.content?.type !== 'text') return;
         const delta = clean(data.content.text);
-        if (!started) {
-          started = true;
-          message.content.push(block);
-          stream.push({ type: 'text_start', contentIndex: 0, partial: message });
+        if (!text) {
+          text = { type: 'text', text: '' };
+          message.content.push(text);
+          stream.push({ type: 'text_start', contentIndex: message.content.length - 1, partial: message });
         }
-        block.text += delta;
-        stream.push({ type: 'text_delta', contentIndex: 0, delta, partial: message });
+        text.text += delta;
+        stream.push({ type: 'text_delta', contentIndex: message.content.length - 1, delta, partial: message });
       });
       void events.catch(abort);
     };
@@ -165,12 +200,12 @@ export default function agyExtension(pi: ExtensionAPI) {
           Object.assign(message.usage, { input: n(u.inputTokens), output: n(u.outputTokens), cacheRead: n(u.cachedReadTokens),
             cacheWrite: n(u.cachedWriteTokens), totalTokens: n(u.totalTokens) });
         }
-        endText();
+        endBlocks();
         message.stopReason = result.stopReason === 'max_tokens' ? 'length' : 'stop';
         stream.push({ type: 'done', reason: message.stopReason, message });
       } catch (error) {
         if (owns) try { await reset(); } catch (cleanup) { error = cleanup; }
-        endText();
+        endBlocks();
         message.stopReason = signal?.aborted ? 'aborted' : 'error';
         message.errorMessage = signal?.aborted ? 'AGY cancelled' : error instanceof Error ? error.message : 'AGY failed';
         stream.push({ type: 'error', reason: message.stopReason, error: message });

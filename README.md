@@ -55,7 +55,7 @@ When AGY asks for permission, Pi shows the action with **Reject once** first and
 | `AGENTS.md` and similar files, which it reads from the folder | The worktree notes: which branch it is on, and how the work will be merged |
 | The thread's folder as its working folder | Projects' tools for checklists, questions and background jobs |
 
-Pi workers get the right-hand column through Pi's system prompt and tools, which this extension does not send. If something there matters, say it in the task or put it in `AGENTS.md`. AGY's final reply is posted as the thread's report.
+Pi workers get the right-hand column through Pi's system prompt and tools, which this extension does not send. If something there matters, say it in the task or put it in `AGENTS.md`. The thread shows a short title for each AGY tool call as it happens. If AGY reports a failure, the line is marked `(failed)`. Pi records these lines as thinking blocks, so they can appear in chat and saved logs, but only AGY's reply text is posted as the thread's report.
 
 ## Tested
 

@@ -16,7 +16,7 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
   process.env.PI_AGY_BIN = binary;
   process.env.SYNTHETIC_API_KEY = 'not-for-agy';
   process.env.PI_CODING_AGENT_DIR = cwd;
-  const hooks = {}, commands = {}, dialogs = [], working = [];
+  const hooks = {}, commands = {}, dialogs = [], working = [], events = [];
   let provider;
   const ctx = { cwd, model:{provider:'agy',api:'agy-acp',id:'cli'}, hasUI:true, isProjectTrusted:()=>true,
     ui:{ notify(){}, setStatus(){}, setWorkingMessage:text=>working.push(text), async select(title,options,config) {
@@ -31,7 +31,10 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
     const stream = provider.streamSimple(ctx.model,{messages:[{role:'system',content:'private'},
       {role:'user',content:'prior'}, {role:'assistant',content:[]},{role:'user',content}]},options);
     const types=[];
-    for await (const event of stream) types.push(event.type);
+    for await (const event of stream) {
+      types.push(event.type);
+      events.push(event);
+    }
     return {...await stream.result(), types};
   };
   t.after(async()=>{
@@ -39,18 +42,18 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
     rmSync(cwd,{recursive:true,force:true});
     delete process.env.PI_AGY_BIN; delete process.env.SYNTHETIC_API_KEY; delete process.env.PI_CODING_AGENT_DIR;
   });
-  return {ctx,run,log,dialogs,working,commands,hooks,ids:()=>provider.models.map(m=>m.id)};
+  return {ctx,run,log,dialogs,working,commands,hooks,events,ids:()=>provider.models.map(m=>m.id)};
 }
 
 test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage and session reuse',async t=>{
   const f=fixture(t);
   assert.deepEqual(f.log(),[]);
   const result=await f.run({onPayload:()=>({text:'replaced'})});
-  assert.deepEqual(result.types,['start','text_start','text_delta','text_end','done']);
+  assert.deepEqual(result.types,['start','thinking_start','thinking_delta','thinking_end','text_start','text_delta','text_end','done']);
   assert.equal(result.usage.totalTokens,5);
-  assert.equal(result.content[0].text,'Ready ✓');
+  assert.deepEqual(result.content,[{type:'thinking',thinking:'AGY · pwd'},{type:'text',text:'Ready ✓'}]);
   assert(f.working.some(s=>s?.includes('pwd')));
-  await f.run();
+  assert.deepEqual((await f.run()).content,result.content);
   const [launch,...packets]=f.log();
   assert.deepEqual(launch.argv,['acp']);
   assert(!launch.env.some(k=>k.startsWith('PI_') || k.includes('API_KEY')));
@@ -58,6 +61,40 @@ test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage
   assert.equal(packets[2].params.value,'auto');
   assert.deepEqual(packets.slice(3).map(p=>p.params.prompt),[[{type:'text',text:'replaced'}],[{type:'text',text:'hello'}]]);
   assert.equal(f.dialogs.length,0);
+});
+
+test('Projects gets one line per call, including late failure, separate from reply text',async t=>{
+  const f=fixture(t,'activity');
+  const result=await f.run();
+  assert.deepEqual(f.events.map(e=>[e.type,e.contentIndex]),[
+    ['start',undefined],['text_start',0],['text_delta',0],['text_end',0],
+    ['thinking_start',1],['thinking_delta',1],['thinking_start',2],['thinking_delta',2],['thinking_end',2],
+    ['text_start',3],['text_delta',3],['thinking_delta',1],['thinking_end',1],
+    ['text_delta',3],['text_end',3],['done',undefined],
+  ]);
+  const live=[];
+  for (const e of f.events) {
+    if (e.type.endsWith('_start')) live[e.contentIndex]='';
+    if (e.type.endsWith('_delta')) live[e.contentIndex]+=e.delta;
+    if (e.type.endsWith('_end')) assert.equal(e.content,live[e.contentIndex]);
+  }
+  assert.deepEqual(live,['Checking.','AGY · Read file  '+'x'.repeat(89)+' (failed)','AGY · run_command','All Ready ✓']);
+  assert.deepEqual(result.content.map(c=>c.text ?? c.thinking),live);
+  assert.equal(result.content.filter(c=>c.type==='text').map(c=>c.text).join('\n'),'Checking.\nAll Ready ✓');
+});
+
+for (const reason of ['aborted','error']) test(`open activity closes on ${reason}`,async t=>{
+  const f=fixture(t,reason==='aborted'?'activity-cancel':'activity-error');
+  const controller=new AbortController();
+  const turn=f.run({signal:controller.signal});
+  if (reason==='aborted') {
+    await until(()=>f.events.some(e=>e.type==='thinking_delta'));
+    controller.abort();
+  }
+  const result=await turn;
+  assert.equal(result.stopReason,reason);
+  assert.deepEqual(result.types,['start','text_start','text_delta','text_end','thinking_start','thinking_delta','thinking_end','error']);
+  assert.equal(f.events.at(-2).contentIndex,1);
 });
 
 test('discovery sends no prompt, selection negotiates mode then model and tree resets session',async t=>{

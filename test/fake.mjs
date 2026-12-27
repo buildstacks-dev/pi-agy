@@ -54,7 +54,19 @@ for await (const line of createInterface({input:process.stdin})) {
     if (scenario === 'crash') process.exit(3);
     else if (scenario === 'hang') continue;
     else if (scenario === 'drift') update({sessionUpdate:'current_mode_update',currentModeId:'accept-edits'});
-    else if (['normal','tree','stubborn'].includes(scenario)) {
+    else if (scenario.startsWith('activity')) {
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Checking.'}});
+      const call={sessionUpdate:'tool_call',toolCallId:'a',title:'Read\nfile\u001b\u202e'+'x'.repeat(120),status:'pending',rawInput:{secret:'private'}};
+      update(call);
+      if (scenario==='activity-cancel') continue;
+      if (scenario==='activity-error') { response(turn,{stopReason:'refusal'}); continue; }
+      update(call);
+      update({sessionUpdate:'tool_call_update',toolCallId:'a',status:'in_progress',title:'changed'});
+      update({sessionUpdate:'tool_call',toolCallId:'b',name:'run_command',title:'private',rawInput:{CommandLine:'private'},status:'completed'});
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'All '}});
+      for (let i=0;i<2;i++) update({sessionUpdate:'tool_call_update',toolCallId:'a',status:'failed',rawOutput:'private'});
+      finish();
+    } else if (['normal','tree','stubborn'].includes(scenario)) {
       update({sessionUpdate:'tool_call',toolCallId:'action',title:'pwd',status:'completed'});
       finish();
     } else {
