@@ -1,0 +1,192 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { permissionDetails } from '../dist/src/permission.js';
+import extension from '../dist/extensions/agy.js';
+
+function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
+  const cwd = mkdtempSync(resolve('.lab-native-'));
+  const binary = `${cwd}/agy`;
+  writeFileSync(binary, `#!${process.execPath}\n${readFileSync('test/fake.mjs','utf8')}`, {mode:0o700});
+  writeFileSync(`${cwd}/scenario`, scenario);
+  process.env.PI_AGY_BIN = binary;
+  process.env.SYNTHETIC_API_KEY = 'not-for-agy';
+  process.env.PI_CODING_AGENT_DIR = cwd;
+  const hooks = {}, commands = {}, dialogs = [], working = [];
+  let provider;
+  const ctx = { cwd, model:{provider:'agy',api:'agy-acp',id:'cli'}, hasUI:true, isProjectTrusted:()=>true,
+    ui:{ notify(){}, setStatus(){}, setWorkingMessage:text=>working.push(text), async select(title,options,config) {
+      dialogs.push({title,options,config});
+      return answer(config.signal);
+    } } };
+  extension({ on:(name,fn)=>hooks[name]=fn, registerCommand:(name,command)=>commands[name]=command.handler,
+    registerProvider(name,config){ assert.equal(name,'agy'); provider=config; } });
+  const log = () => existsSync(`${cwd}/audit`) ? readFileSync(`${cwd}/audit`,'utf8').trim().split('\n').map(JSON.parse) : [];
+  const run = async (options={},content='hello',foreground=true) => {
+    if (foreground) hooks.turn_start({},ctx);
+    const stream = provider.streamSimple(ctx.model,{messages:[{role:'system',content:'private'},
+      {role:'user',content:'prior'}, {role:'assistant',content:[]},{role:'user',content}]},options);
+    const types=[];
+    for await (const event of stream) types.push(event.type);
+    return {...await stream.result(), types};
+  };
+  t.after(async()=>{
+    await hooks.session_shutdown();
+    rmSync(cwd,{recursive:true,force:true});
+    delete process.env.PI_AGY_BIN; delete process.env.SYNTHETIC_API_KEY; delete process.env.PI_CODING_AGENT_DIR;
+  });
+  return {ctx,run,log,dialogs,working,commands,hooks,ids:()=>provider.models.map(m=>m.id)};
+}
+
+test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage and session reuse',async t=>{
+  const f=fixture(t);
+  assert.deepEqual(f.log(),[]);
+  const result=await f.run({onPayload:()=>({text:'replaced'})});
+  assert.deepEqual(result.types,['start','text_start','text_delta','text_end','done']);
+  assert.equal(result.usage.totalTokens,5);
+  assert.equal(result.content[0].text,'Ready ✓');
+  assert(f.working.some(s=>s?.includes('pwd')));
+  await f.run();
+  const [launch,...packets]=f.log();
+  assert.deepEqual(launch.argv,['acp']);
+  assert(!launch.env.some(k=>k.startsWith('PI_') || k.includes('API_KEY')));
+  assert.deepEqual(packets.map(p=>p.method),['initialize','session/new','session/set_config_option','session/prompt','session/prompt']);
+  assert.equal(packets[2].params.value,'auto');
+  assert.deepEqual(packets.slice(3).map(p=>p.params.prompt),[[{type:'text',text:'replaced'}],[{type:'text',text:'hello'}]]);
+  assert.equal(f.dialogs.length,0);
+});
+
+test('discovery sends no prompt, selection negotiates mode then model and tree resets session',async t=>{
+  const f=fixture(t);
+  await f.commands['agy-models']('',f.ctx);
+  assert.deepEqual(f.ids(),['cli','one','two']);
+  let reloaded;
+  extension({ on(){}, registerCommand(){}, registerProvider(_,config){ reloaded=config; } });
+  assert.deepEqual(reloaded.models.map(m=>m.id),f.ids());
+  assert(!f.log().some(p=>p.method==='session/prompt'));
+  await f.commands['agy-mode']('plan',f.ctx);
+  f.ctx.model.id='two';
+  assert.equal((await f.run()).stopReason,'stop');
+  assert.deepEqual(f.log().filter(p=>p.method==='session/set_config_option').map(p=>p.params.value),['auto','plan','two']);
+  await f.hooks.session_tree();
+  await f.run();
+  assert.equal(f.log().filter(p=>p.method==='initialize').length,3);
+});
+
+for (const scenario of ['unsupported','ignored','drift']) test(`reject ${scenario} mode`,async t=>{
+  const f=fixture(t,scenario);
+  assert.equal((await f.run()).stopReason,'error');
+  assert.equal(f.log().some(p=>p.method==='session/prompt'),scenario==='drift');
+});
+
+for (const [answer,expected] of [['Allow once','yes'],['Reject once','no'],[undefined,undefined],['Allow always',undefined]]) {
+  test(`Auto still asks: ${answer ?? 'Escape'}; distrust option labels`,async t=>{
+    const f=fixture(t,'ask',()=>answer);
+    assert.equal((await f.run()).stopReason,'stop');
+    assert.equal(f.dialogs.length,1);
+    assert.equal(f.dialogs[0].config.blockedKind,'permission');
+    assert.deepEqual(f.dialogs[0].options,['Reject once','Allow once']);
+    assert.deepEqual(f.log().at(-1).result.outcome,expected ? {outcome:'selected',optionId:expected}:{outcome:'cancelled'});
+  });
+}
+for (const scenario of ['duplicate','foreign','ambiguous','permanent','huge','headless']) test(`dismiss ${scenario} request`,async t=>{
+  const f=fixture(t,scenario);
+  if (scenario==='headless') f.ctx.hasUI=false;
+  assert.equal((await f.run()).stopReason,'stop');
+  assert.equal(f.dialogs.length,0);
+  assert.deepEqual(f.log().at(-1).result.outcome,{outcome:'cancelled'});
+});
+
+test('TUI shows the actual command and working directory; a failed dialog never approves',async t=>{
+  const f=fixture(t,'command',()=>{throw Error('closed');});
+  f.ctx.mode='tui';
+  await f.run();
+  assert.match(f.dialogs[0].title,/\$ touch r0/);
+  assert.match(f.dialogs[0].title,/\/sample/);
+  assert.deepEqual(f.log().at(-1).result.outcome,{outcome:'cancelled'});
+});
+
+test('parallel permissions are reviewed serially with independent choices',async t=>{
+  let active=0,max=0,n=0;
+  const f=fixture(t,'parallel',async()=>{ max=Math.max(++active,max); await sleep(15); active--; return n++?'Reject once':'Allow once'; });
+  await f.run();
+  assert.equal(max,1);
+  assert.deepEqual(f.log().filter(p=>p.result).map(p=>[p.id,p.result.outcome.optionId]),[['r0','yes'],['r1','no']]);
+});
+
+test('abort while reviewing cancels ACP, closes the dialog and ignores late approval',async t=>{
+  const controller=new AbortController();
+  const f=fixture(t,'ask',async()=>{ controller.abort(); await sleep(50); return 'Allow once'; });
+  assert.equal((await f.run({signal:controller.signal})).stopReason,'aborted');
+  await sleep(70);
+  assert(f.dialogs[0].config.signal.aborted);
+  assert(f.log().some(p=>p.method==='session/cancel'));
+  assert(!f.log().some(p=>p.result?.outcome?.optionId));
+});
+
+test('background, image, aborted, and untrusted requests never launch AGY',async t=>{
+  const f=fixture(t);
+  assert.equal((await f.run({},'background',false)).stopReason,'error');
+  assert.equal((await f.run({},[{type:'image'}])).stopReason,'error');
+  assert.equal((await f.run({signal:AbortSignal.abort()})).stopReason,'aborted');
+  f.ctx.isProjectTrusted=()=>false;
+  assert.equal((await f.run()).stopReason,'error');
+  assert.deepEqual(f.log(),[]);
+});
+
+const alive=pid=>{ try { process.kill(pid,0); return true; } catch(error) { if(error.code==='ESRCH') return false; throw error; } };
+async function until(check,timeout=5000) {
+  for(const end=Date.now()+timeout;!check();await sleep(20)) if(Date.now()>end) throw Error(`Timed out: ${check}`);
+}
+const processes=log=>{ const {pid,watchdog}=log.find(e=>e.pid); return [pid,-pid,watchdog,log.find(e=>e.child).child]; };
+
+for (const scenario of ['tree','stubborn','crash','hang']) test(`no process is left behind: ${scenario}`,async t=>{
+  const f=fixture(t,scenario);
+  const controller=new AbortController();
+  const turn=f.run({signal:controller.signal});
+  if (scenario==='hang') {
+    await until(()=>f.log().some(p=>p.method==='session/prompt'));
+    controller.abort();
+  }
+  const {stopReason}=await turn;
+  assert.equal(stopReason,{crash:'error',hang:'aborted'}[scenario] ?? 'stop');
+  if (scenario==='tree' || scenario==='stubborn') assert(processes(f.log()).every(alive));
+  await f.hooks.session_shutdown();
+  await until(()=>processes(f.log()).every(pid=>!alive(pid)));
+  assert(f.log().some(p=>p.term),'asked politely first');
+});
+
+test('AGY is stopped even when Pi itself is killed',async t=>{
+  const f=fixture(t,'tree');
+  const owner=spawn(process.execPath,['--input-type=module','-e',`
+    import { NativeSession } from ${JSON.stringify(new URL('../dist/src/native.js',import.meta.url).href)};
+    const session=new NativeSession(process.env.PI_AGY_BIN,process.cwd());
+    await session.open('auto'); process.send('ready'); setInterval(()=>{},1000);
+  `],{cwd:f.ctx.cwd,stdio:['ignore','ignore','inherit','ipc']});
+  await once(owner,'message');
+  const running=processes(f.log());
+  assert(running.every(alive));
+  owner.kill('SIGKILL');
+  await until(()=>running.every(pid=>!alive(pid)));
+});
+
+test('permission details: only the text of an edit is shortened, and that is said',()=>{
+  const input={Path:'/p/a.txt',Content:'y'.repeat(9000)};
+  const short=permissionDetails({toolCallId:'x',name:'write_file',kind:'edit',args:input,rawInput:input});
+  assert.equal(short.hidden,8000);
+  assert.match(short.text,/8000 more characters/);
+  assert.equal(permissionDetails({toolCallId:'x',name:'run_command',kind:'execute',rawInput:{CommandLine:'z'.repeat(5000)}}),undefined);
+});
+
+test('a program that is not agy, or is missing, is refused before anything starts',async t=>{
+  const f=fixture(t);
+  for (const binary of ['agy','/bin/sh',`${f.ctx.cwd}/missing/agy`]) {
+    process.env.PI_AGY_BIN=binary;
+    assert.equal((await f.run()).stopReason,'error');
+  }
+  assert.deepEqual(f.log(),[]);
+});

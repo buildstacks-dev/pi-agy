@@ -1,0 +1,59 @@
+{
+  "name": "@buildstacks-dev/pi-agy",
+  "version": "0.2.0-beta.1",
+  "description": "Use Google's Antigravity CLI (AGY) as a model in Pi, over the Agent Client Protocol. Unofficial.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Bikram Gupta",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/buildstacks-dev/pi-agy.git"
+  },
+  "homepage": "https://github.com/buildstacks-dev/pi-agy#readme",
+  "bugs": "https://github.com/buildstacks-dev/pi-agy/issues",
+  "publishConfig": {
+    "access": "public",
+    "tag": "beta"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "antigravity",
+    "agy",
+    "acp"
+  ],
+  "files": [
+    "dist/**/*",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "link-host": "node ./scripts/link-host.mjs",
+    "build": "node ./scripts/link-host.mjs && node ./scripts/clean.mjs && tsc -p tsconfig.json",
+    "test": "npm run build && PI_OFFLINE=1 node --test --test-timeout=20000 \"test/*.test.mjs\"",
+    "test:live": "npm run build && node scripts/live.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/extensions/agy.js"
+    ],
+    "changelogPath": "./CHANGELOG.md",
+    "image": "https://raw.githubusercontent.com/buildstacks-dev/pi-agy/main/docs/screenshot.png"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.0"
+  }
+}

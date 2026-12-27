@@ -1,0 +1,243 @@
+import { homedir } from 'node:os';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { join } from 'node:path';
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import { permissionDetails } from '../src/permission.js';
+import { NativeSession } from '../src/native.js';
+const binary = () => process.env.PI_AGY_BIN ?? join(homedir(), '.local/bin/agy');
+const clean = (s) => s.replace(/[\p{Cc}\p{Cf}]/gu, c => c === '\n' ? c : ' ');
+const modes = { auto: 'Auto', default: 'Default', plan: 'Plan' };
+const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+// Cache only model IDs explicitly requested with /agy-models. Never run AGY
+// on Pi startup; validate the chosen ID again against the live ACP session.
+const catalogPath = () => join(getAgentDir(), 'agy-models.json');
+function cachedModels() {
+    try {
+        const cache = JSON.parse(readFileSync(catalogPath(), 'utf8'));
+        if (cache.binary === binary() && Array.isArray(cache.ids) && cache.ids.every((id) => typeof id === 'string'))
+            return [...new Set(cache.ids)];
+    }
+    catch { /* absent or stale */ }
+    return [];
+}
+function review(ctx) {
+    return async (call, signal) => {
+        if (!ctx.hasUI || signal.aborted)
+            return;
+        const details = permissionDetails(call);
+        if (!details) {
+            ctx.ui.notify('AGY request too large to review; dismissed', 'warning');
+            return;
+        }
+        const title = clean(String(call.name ?? call.kind ?? 'Tool'));
+        const hidden = details.hidden ? ` (${details.hidden} characters omitted)` : '';
+        // Keep actual inputs (including cwd and flags), not just the agent's title.
+        const shown = JSON.parse(details.text);
+        if (shown.input && shown.name && shown.title === shown.input.CommandLine)
+            delete shown.title;
+        delete shown.sessionUpdate;
+        delete shown.toolCallId;
+        delete shown.status;
+        let body = JSON.stringify(shown, null, 2);
+        if (ctx.mode === 'tui' && shown.name === 'run_command' && typeof shown.input?.CommandLine === 'string') {
+            const { CommandLine, ...parameters } = shown.input;
+            const { input, name, kind, ...extra } = shown;
+            // Keep every extra field visible without burying the command in ACP metadata.
+            body = [`$ ${JSON.stringify(CommandLine).slice(1, -1)}`,
+                ...Object.entries(parameters).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`),
+                ...(Object.keys(extra).length ? [JSON.stringify(extra)] : [])].join('\n');
+        }
+        const answer = await ctx.ui.select(`AGY · ${title}${hidden}\n${clean(body)}`, ['Reject once', 'Allow once'], { signal, blockedKind: 'permission' });
+        if (answer === 'Allow once')
+            return 'allow_once';
+        if (answer === 'Reject once') {
+            ctx.ui.notify(`AGY · ${title} rejected`, 'info');
+            return 'reject_once';
+        }
+    };
+}
+export default function agyExtension(pi) {
+    let mode = 'auto';
+    let client;
+    let selected;
+    let turn;
+    let busy = false;
+    async function reset() {
+        const owner = client;
+        await owner?.close();
+        if (client === owner)
+            client = undefined;
+    }
+    function status(ctx, active = ctx.model?.provider === 'agy') {
+        ctx.ui.setStatus('agy', active ? `AGY · ${modes[mode]}` : undefined);
+    }
+    pi.on('session_start', (_, ctx) => status(ctx));
+    pi.on('model_select', async ({ model }, ctx) => {
+        await reset();
+        status(ctx, model.provider === 'agy');
+    });
+    pi.on('session_shutdown', reset);
+    pi.on('session_tree', reset);
+    // Only consume a foreground agent turn. Never execute background summaries,
+    // titles, compaction jobs or other extensions' model requests as CLI tasks.
+    pi.on('turn_start', (_, ctx) => { turn = ctx.model?.provider === 'agy' ? ctx : undefined; });
+    pi.on('turn_end', () => { turn = undefined; });
+    const streamSimple = (model, context, options = {}) => {
+        const stream = createAssistantMessageEventStream();
+        const message = {
+            role: 'assistant', provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(),
+            content: [], stopReason: 'pending', usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
+        };
+        const ctx = turn;
+        turn = undefined;
+        const { signal } = options;
+        const abort = () => client?.cancel();
+        const block = { type: 'text', text: '' };
+        let events = Promise.resolve();
+        let started = false;
+        let ended = false;
+        const endText = () => {
+            if (started && !ended)
+                stream.push({ type: 'text_end', contentIndex: 0, content: block.text, partial: message });
+            ended = true;
+        };
+        const update = (data) => {
+            events = events.then(async () => {
+                await options.onProviderStreamEvent?.(data, model);
+                if (ended || signal?.aborted)
+                    return;
+                if (data.sessionUpdate === 'tool_call' || data.sessionUpdate === 'tool_call_update') {
+                    const title = clean(String(data.title ?? data.name ?? data.kind ?? 'tool')).replaceAll('\n', ' ').slice(0, 100);
+                    ctx?.ui.setWorkingMessage(`AGY · ${title}`);
+                }
+                if (data.sessionUpdate !== 'agent_message_chunk' || data.content?.type !== 'text')
+                    return;
+                const delta = clean(data.content.text);
+                if (!started) {
+                    started = true;
+                    message.content.push(block);
+                    stream.push({ type: 'text_start', contentIndex: 0, partial: message });
+                }
+                block.text += delta;
+                stream.push({ type: 'text_delta', contentIndex: 0, delta, partial: message });
+            });
+            void events.catch(abort);
+        };
+        void (async () => {
+            let owns = false;
+            try {
+                if (!ctx || ctx.model?.id !== model.id || busy)
+                    throw Error('AGY requires a foreground Pi chat turn');
+                if (!ctx.isProjectTrusted())
+                    throw Error('AGY requires a trusted Pi workspace');
+                const last = context.messages.at(-1);
+                if (last?.role !== 'user')
+                    throw Error('AGY expects a new user message');
+                const text = typeof last.content === 'string' ? last.content : last.content.map(part => {
+                    if (part.type !== 'text')
+                        throw Error('AGY currently accepts text only');
+                    return part.text;
+                }).join('\n');
+                const payload = { text };
+                const request = await options.onPayload?.(payload, model) ?? payload;
+                if (typeof request !== 'object' || !('text' in request) || typeof request.text !== 'string' || !request.text.trim())
+                    throw Error('Expected a text prompt');
+                signal?.throwIfAborted();
+                busy = owns = true;
+                signal?.addEventListener('abort', abort, { once: true });
+                if (client && (client.stopped || selected !== model.id || client.cwd !== ctx.cwd))
+                    await reset();
+                if (!client) {
+                    ctx.ui.setWorkingMessage('Starting AGY…');
+                    client = new NativeSession(binary(), ctx.cwd);
+                    selected = model.id;
+                    const info = await client.open(mode, model.id === 'cli' ? undefined : model.id);
+                    ctx.ui.setStatus('agy', `AGY · ${modes[mode]} · ${clean(info.model)}`);
+                }
+                signal?.throwIfAborted();
+                ctx.ui.setWorkingMessage('AGY…');
+                stream.push({ type: 'start', partial: message });
+                const result = await client.prompt(request.text, update, review(ctx));
+                await events;
+                signal?.throwIfAborted();
+                if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens')
+                    throw Error(`AGY stopped: ${clean(String(result.stopReason))}`);
+                const u = result.usage;
+                if (u) {
+                    const n = (v) => Number.isSafeInteger(v) && v >= 0 ? v : 0;
+                    Object.assign(message.usage, { input: n(u.inputTokens), output: n(u.outputTokens), cacheRead: n(u.cachedReadTokens),
+                        cacheWrite: n(u.cachedWriteTokens), totalTokens: n(u.totalTokens) });
+                }
+                endText();
+                message.stopReason = result.stopReason === 'max_tokens' ? 'length' : 'stop';
+                stream.push({ type: 'done', reason: message.stopReason, message });
+            }
+            catch (error) {
+                if (owns)
+                    try {
+                        await reset();
+                    }
+                    catch (cleanup) {
+                        error = cleanup;
+                    }
+                endText();
+                message.stopReason = signal?.aborted ? 'aborted' : 'error';
+                message.errorMessage = signal?.aborted ? 'AGY cancelled' : error instanceof Error ? error.message : 'AGY failed';
+                stream.push({ type: 'error', reason: message.stopReason, error: message });
+            }
+            finally {
+                signal?.removeEventListener('abort', abort);
+                if (owns) {
+                    busy = false;
+                    ctx?.ui.setWorkingMessage();
+                }
+                stream.end();
+            }
+        })();
+        return stream;
+    };
+    function register(ids = []) {
+        pi.registerProvider('agy', {
+            name: 'Antigravity CLI', api: 'agy-acp', baseUrl: 'acp://local', apiKey: 'local-cli', streamSimple,
+            models: ['cli', ...ids.filter(id => id !== 'cli' && /^[\w.-]+$/.test(id))].map(id => ({
+                id, name: id === 'cli' ? 'AGY · CLI default' : `AGY · ${id}`, input: ['text'], reasoning: false,
+                contextWindow: 1048576, maxTokens: 65536, cost,
+            })),
+        });
+    }
+    register(cachedModels());
+    pi.registerCommand('agy-models', { description: 'Discover this CLI’s models for /model', async handler(_, ctx) {
+            if (!ctx.isProjectTrusted() || busy)
+                throw Error('AGY needs an idle, trusted workspace');
+            const discovery = new NativeSession(binary(), ctx.cwd);
+            try {
+                const { models } = await discovery.open(mode);
+                const target = catalogPath();
+                const temp = `${target}.${randomUUID()}`;
+                writeFileSync(temp, JSON.stringify({ binary: binary(), ids: models }), { mode: 0o600, flag: 'wx' });
+                renameSync(temp, target);
+                register(models);
+                ctx.ui.notify(`AGY · ${models.length} models available in /model`, 'info');
+            }
+            finally {
+                await discovery.close();
+            }
+        } });
+    pi.registerCommand('agy-mode', { description: 'AGY mode: auto, default or plan (starts fresh)', async handler(args, ctx) {
+            if (busy)
+                throw Error('Stop the current AGY turn first');
+            const next = args.trim() || await ctx.ui.select('AGY mode · starts a fresh conversation', Object.keys(modes));
+            if (!next)
+                return;
+            if (!Object.hasOwn(modes, next))
+                throw Error('Choose auto, default or plan');
+            if (next !== mode) {
+                await reset();
+                mode = next;
+            }
+            status(ctx);
+            ctx.ui.notify(`AGY · ${modes[mode]}`, 'info');
+        } });
+}
