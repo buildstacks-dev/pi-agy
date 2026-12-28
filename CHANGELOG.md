@@ -8,6 +8,8 @@
   Escape, a tree move, a fork or a model/mode change. Missed messages are
   restored as plain text (about 16,000 characters, no summaries), a notice
   says what AGY was given, and a restore failure never blocks a message.
+- Pass your `PATH` to AGY, so it can find tools in folders such as `~/.local/bin`. Empty and relative entries are dropped.
+- Pass proxy and certificate settings to AGY if they are set. API keys, tokens and `SSH_AUTH_SOCK` are still not passed.
 
 ## [0.2.0-beta.1] - 2026-12-27
 

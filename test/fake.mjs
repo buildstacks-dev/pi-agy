@@ -9,6 +9,8 @@ const readStore = id => existsSync(storePath(id)) ? JSON.parse(readFileSync(stor
 const writeStore = (id, turns) => writeFileSync(storePath(id), JSON.stringify(turns));
 const log = obj => appendFileSync('audit', JSON.stringify(obj)+'\n');
 log({argv:process.argv.slice(2), env:Object.keys(process.env), pid:process.pid, watchdog:process.ppid});
+if (scenario === 'environment') log({values:Object.fromEntries(Object.entries(process.env)
+  .filter(([name]) => /^PATH$|_PROXY$|CERT|CA_BUNDLE$|CAINFO$/i.test(name)))});
 // A child that ignores a polite stop, and for 'stubborn' and 'hang' a leader that does too.
 if (['tree','stubborn','hang','crash'].includes(scenario)) {
   const child = spawn(process.execPath, ['-e', `
@@ -94,7 +96,7 @@ for await (const line of createInterface({input:process.stdin})) {
       update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'All '}});
       for (let i=0;i<2;i++) update({sessionUpdate:'tool_call_update',toolCallId:'a',status:'failed',rawOutput:'private'});
       finish();
-    } else if (['normal','tree','stubborn'].includes(scenario)) {
+    } else if (['normal','environment','tree','stubborn'].includes(scenario)) {
       update({sessionUpdate:'tool_call',toolCallId:'action',title:'pwd',status:'completed'});
       finish();
     } else {
