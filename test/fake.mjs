@@ -1,8 +1,12 @@
 import { createInterface } from 'node:readline';
-import { readFileSync, appendFileSync } from 'node:fs';
+import { readFileSync, appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 const scenario = readFileSync('scenario', 'utf8');
+// Sessions persist across fake processes, like real AGY sessions on disk.
+const storePath = id => `agy-session-${id}.json`;
+const readStore = id => existsSync(storePath(id)) ? JSON.parse(readFileSync(storePath(id), 'utf8')) : undefined;
+const writeStore = (id, turns) => writeFileSync(storePath(id), JSON.stringify(turns));
 const log = obj => appendFileSync('audit', JSON.stringify(obj)+'\n');
 log({argv:process.argv.slice(2), env:Object.keys(process.env), pid:process.pid, watchdog:process.ppid});
 // A child that ignores a polite stop, and for 'stubborn' and 'hang' a leader that does too.
@@ -16,14 +20,14 @@ if (['tree','stubborn','hang','crash'].includes(scenario)) {
   log({child:child.pid});
   if (scenario === 'stubborn' || scenario === 'hang') { process.on('SIGTERM',()=>{}); setTimeout(()=>process.exit(1),20000); }
 }
-const sessionId = 'local';
+let sessionId = 'local';
 const send = data => console.log(JSON.stringify({jsonrpc:'2.0', ...data}));
 const update = update => send({method:'session/update',params:{sessionId,update}});
 const response = (id,result) => send({id,result});
 const values = {mode:'default', model:'one'};
 const configOptions = () => Object.entries(values).map(([id,currentValue])=>({id,currentValue,type:'select',
   options:(id === 'model' ? ['one','two'] : scenario === 'unsupported' ? ['default'] : ['default','auto','plan']).map(value=>({value}))}));
-let turn, remaining;
+let turn, remaining, promptsSeen = 0;
 function finish() {
   update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Ready ✓'}});
   response(turn,{stopReason:'end_turn',usage:{inputTokens:2,outputTokens:3,totalTokens:5}});
@@ -43,7 +47,24 @@ for await (const line of createInterface({input:process.stdin})) {
   const {method,id,params} = packet;
   log(packet);
   if (method === 'initialize') response(id,{protocolVersion:1});
-  else if (method === 'session/new') response(id,{sessionId,configOptions:configOptions()});
+  else if (method === 'session/new') {
+    const n = existsSync('agy-counter') ? Number(readFileSync('agy-counter','utf8')) + 1 : 1;
+    writeFileSync('agy-counter', String(n));
+    sessionId = `s${n}`;
+    writeStore(sessionId, []);
+    response(id,{sessionId,configOptions:configOptions()});
+  }
+  else if (method === 'session/load') {
+    const turns = scenario === 'load-fails' ? undefined : readStore(params.sessionId);
+    if (!turns) { send({id,error:{code:-32002,message:'Session not found'}}); continue; }
+    sessionId = params.sessionId;
+    const replay = scenario === 'load-short' ? turns.slice(0,-1) : turns;
+    for (const turn of replay) {
+      if (turn.userText) update({sessionUpdate:'user_message_chunk',content:{type:'text',text:'earlier prompt'}});
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Ready ✓'}});
+    }
+    response(id,{sessionId,configOptions:configOptions()});
+  }
   else if (method === 'session/set_config_option') {
     if (scenario !== 'ignored') values[params.configId] = params.value;
     const config = {configOptions:configOptions()};
@@ -51,6 +72,10 @@ for await (const line of createInterface({input:process.stdin})) {
     update({sessionUpdate:'config_option_update',...config});
   } else if (method === 'session/prompt') {
     turn = id;
+    promptsSeen++;
+    const stored = readStore(params.sessionId) ?? [];
+    stored.push({userText: params.prompt.some(b => b.type === 'text' && b.text?.trim())});
+    writeStore(params.sessionId, stored);
     if (scenario === 'crash') process.exit(3);
     else if (scenario === 'hang') continue;
     else if (scenario === 'drift') update({sessionUpdate:'current_mode_update',currentModeId:'accept-edits'});
@@ -58,7 +83,7 @@ for await (const line of createInterface({input:process.stdin})) {
       update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Checking.'}});
       const call={sessionUpdate:'tool_call',toolCallId:'a',title:'Read\nfile\u001b\u202e'+'x'.repeat(120),status:'pending',rawInput:{secret:'private'}};
       update(call);
-      if (scenario==='activity-cancel') continue;
+      if (scenario==='activity-cancel' && promptsSeen===1) continue;
       if (scenario==='activity-error') { response(turn,{stopReason:'refusal'}); continue; }
       update(call);
       update({sessionUpdate:'tool_call_update',toolCallId:'a',status:'in_progress',title:'changed'});

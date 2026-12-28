@@ -1,6 +1,6 @@
 # Context sync between Pi and AGY
 
-**Status: proposal, not built.**
+**Status: built.**
 
 ## The problem
 
@@ -68,11 +68,14 @@ We don't write summaries. That would need another model, which adds cost and del
 
 We tested AGY 1.6.4 directly on macOS, without Pi. A new AGY process reopened an earlier session using the same session ID, and AGY remembered the conversation, including a turn that had been cancelled. We could also count the turns.
 
-We still need to test changing the model or mode in a reopened session, turns with images, and what happens after AGY shortens its own history. If any of these doesn't work reliably, we start a new session instead.
+Since then, against the real signed-in AGY:
 
-## Build plan
+- Changing the model and the mode in a reopened session works: AGY confirms both, and the conversation is still there. So a model or mode change reopens the same session instead of starting a new one.
+- Reopening replays the history as session updates while no prompt is running, and asks for no permissions. The extension drops those updates, so old text and permission questions don't appear in Pi again.
+- A turn with an image loses its user chunk in the replay, although the reply is there. Turn counting therefore also counts an agent reply that follows a finished reply. If the counted turns don't match the stamp either way, we start a new session.
+- We could not make AGY shorten its own history without spending a lot of quota, so that case is untested. A shortened history would count fewer turns than the stamp, which starts a new session — the safe fallback above.
 
-We build all of this together. The tests cover every row in the table and check that the notice matches what AGY was really sent.
+The fake-AGY tests cover every row in the table, a catch-up that is too big, and reopening or catch-up failing. Live checks in Pi covered a restart, Escape then a corrected message, going back in the tree, forking, and switching to another AGY model and back, plus the notice staying on screen in the TUI and appearing as the first line with `pi -p`.
 
 ## Reference
 

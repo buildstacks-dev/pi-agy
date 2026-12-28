@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from '@earendil-works/pi-coding-agent';
 import { permissionDetails } from '../src/permission.js';
+import { behindNotice, buildCatchup, catchupPrompt, exchangesFrom, newSessionNotice, type Exchange } from '../src/context.js';
 import { NativeSession, type Mode, type Review } from '../src/native.js';
 import type { Packet } from '../src/wire.js';
 
@@ -61,20 +62,52 @@ function review(ctx: ExtensionContext): Review {
   };
 }
 
+interface Stamp { sessionId: string; turns: number; covered: number; notice?: string }
+
 export default function agyExtension(pi: ExtensionAPI) {
   let mode: Mode = 'auto';
   let client: NativeSession | undefined;
   let selected: string | undefined;
   let turn: ExtensionContext | undefined;
   let busy = false;
+  // What the live AGY session covers: Pi turns given to it and its own turn
+  // count. The stamp in the Pi session carries the same facts across restarts.
+  let live: { covered: number; turns: number } | undefined;
+  let liveNotice: string | undefined;
+
+  // The stamp is a custom session entry: never sent to a model, no tokens.
+  function readStamp(ctx: ExtensionContext): Stamp | undefined {
+    try {
+      const entries = ctx.sessionManager.getBranch();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i] as { type?: string; customType?: string; data?: unknown };
+        if (entry.type !== 'custom' || entry.customType !== 'agy-context') continue;
+        const data = entry.data as Stamp;
+        if (typeof data?.sessionId === 'string' && data.sessionId &&
+            Number.isSafeInteger(data.turns) && data.turns >= 0 &&
+            Number.isSafeInteger(data.covered) && data.covered >= 0) return data;
+        return undefined;
+      }
+    } catch { /* no usable stamp */ }
+    return undefined;
+  }
+  function appendStamp(stamp: Stamp) {
+    try { pi.appendEntry('agy-context', stamp); } catch { /* the turn still counts in memory */ }
+  }
+  function showNotice(ctx: ExtensionContext) {
+    if (ctx.mode === 'tui') ctx.ui.setWidget('agy-context', liveNotice ? [liveNotice] : undefined);
+  }
 
   async function reset() {
     const owner = client;
     await owner?.close();
     if (client === owner) client = undefined;
+    live = undefined;
+    liveNotice = undefined;
   }
   function status(ctx: ExtensionContext, active = ctx.model?.provider === 'agy') {
     ctx.ui.setStatus('agy', active ? `AGY · ${modes[mode]}` : undefined);
+    if (!active && ctx.mode === 'tui') ctx.ui.setWidget('agy-context', undefined);
   }
   pi.on('session_start', (_, ctx) => status(ctx));
   pi.on('model_select', async ({ model }, ctx) => {
@@ -105,6 +138,14 @@ export default function agyExtension(pi: ExtensionAPI) {
       if (!text) return;
       stream.push({ type: 'text_end', contentIndex: message.content.length - 1, content: text.text, partial: message });
       text = undefined;
+    };
+    const openText = () => {
+      if (!text) {
+        text = { type: 'text', text: '' };
+        message.content.push(text);
+        stream.push({ type: 'text_start', contentIndex: message.content.length - 1, partial: message });
+      }
+      return text;
     };
     // Projects appends deltas by contentIndex. Give each call its own line so
     // even a late failure can mark the original call without repeating it.
@@ -163,6 +204,8 @@ export default function agyExtension(pi: ExtensionAPI) {
     };
     void (async () => {
       let owns = false;
+      let pendingStamp: Stamp | undefined;
+      let stamped = false;
       try {
         if (!ctx || ctx.model?.id !== model.id || busy) throw Error('AGY requires a foreground Pi chat turn');
         if (!ctx.isProjectTrusted()) throw Error('AGY requires a trusted Pi workspace');
@@ -187,20 +230,89 @@ export default function agyExtension(pi: ExtensionAPI) {
         signal?.throwIfAborted();
         busy = owns = true;
         signal?.addEventListener('abort', abort, { once: true });
-        if (client && (client.stopped || selected !== model.id || client.cwd !== ctx.cwd)) await reset();
+        // Work out what AGY is missing before anything is sent. Any failure
+        // here falls back to a new session with only the latest message; the
+        // user's message still goes to AGY either way.
+        let promptText = request.text;
+        let freshNotice: string | undefined;
+        const hadPrior = context.messages.slice(0, -1).some(m => m.role === 'user' || m.role === 'assistant');
+        let exchanges: Exchange[] = [];
+        let exchangesOk = true;
+        try { exchanges = exchangesFrom(context.messages.slice(0, -1) as never[]); } catch { exchangesOk = false; }
+        const piBefore = exchanges.length;
+        if (client && (client.stopped || selected !== model.id || client.cwd !== ctx.cwd ||
+            !live || live.covered !== piBefore)) await reset();
         if (!client) {
-          ctx.ui.setWorkingMessage('Starting AGY…');
-          client = new NativeSession(binary(), ctx.cwd);
-          selected = model.id;
-          const info = await client.open(mode, model.id === 'cli' ? undefined : model.id);
-          ctx.ui.setStatus('agy', `AGY · ${modes[mode]} · ${clean(info.model)}`);
+          let reopened = false;
+          if (exchangesOk) try {
+            const stamp = readStamp(ctx);
+            if (stamp) {
+              const candidate = new NativeSession(binary(), ctx.cwd);
+              try {
+                const loaded = await candidate.load(stamp.sessionId, mode, model.id === 'cli' ? undefined : model.id);
+                // A short count means AGY shortened or lost its history; a
+                // long one means it is ahead of this point in the Pi chat.
+                if (loaded.turns !== stamp.turns || stamp.covered > piBefore) throw Error('AGY session out of step');
+                client = candidate;
+                selected = model.id;
+                live = { covered: stamp.covered, turns: loaded.turns };
+                liveNotice = stamp.notice;
+                ctx.ui.setStatus('agy', `AGY · ${modes[mode]} · ${clean(loaded.model)}`);
+                if (stamp.covered < piBefore) {
+                  const missed = buildCatchup(exchanges.slice(stamp.covered), false);
+                  if (missed.included) promptText = catchupPrompt(missed, request.text, false);
+                  liveNotice = freshNotice = behindNotice(missed);
+                }
+                reopened = true;
+              } catch (error) {
+                try { await candidate.close(); } catch { /* already gone */ }
+                throw error;
+              }
+            }
+          } catch { /* can't reopen: start a new session below */ }
+          if (!client) {
+            ctx.ui.setWorkingMessage('Starting AGY…');
+            client = new NativeSession(binary(), ctx.cwd);
+            selected = model.id;
+            const info = await client.open(mode, model.id === 'cli' ? undefined : model.id);
+            ctx.ui.setStatus('agy', `AGY · ${modes[mode]} · ${clean(info.model)}`);
+            live = { covered: piBefore, turns: 0 };
+            if (!exchangesOk) {
+              liveNotice = freshNotice = hadPrior
+                ? "AGY started a new session with only your latest message. It can't see anything above." : undefined;
+            } else if (!reopened) try {
+              const restored = buildCatchup(exchanges, true);
+              if (restored.included) promptText = catchupPrompt(restored, request.text, true);
+              liveNotice = freshNotice = newSessionNotice(restored);
+            } catch {
+              liveNotice = freshNotice = hadPrior
+                ? "AGY started a new session with only your latest message. It can't see anything above." : undefined;
+            }
+          }
         }
         signal?.throwIfAborted();
         ctx.ui.setWorkingMessage('AGY…');
         stream.push({ type: 'start', partial: message });
-        const blocks: Packet[] = [...(request.text.trim() ? [{ type: 'text', text: request.text }] : []), ...images];
+        showNotice(ctx);
+        // Where there is no screen, the notice is the first line of the reply.
+        if (freshNotice && ctx.mode !== 'tui') {
+          const block = openText();
+          const delta = `${freshNotice}\n`;
+          block.text += delta;
+          stream.push({ type: 'text_delta', contentIndex: message.content.length - 1, delta, partial: message });
+        }
+        const blocks: Packet[] = [...(promptText.trim() ? [{ type: 'text', text: promptText }] : []), ...images];
+        if (client.sessionId && live)
+          pendingStamp = { sessionId: client.sessionId, turns: live.turns + 1, covered: piBefore + 1, notice: liveNotice };
         const result = await client.prompt(blocks, update, review(ctx));
         await events;
+        // AGY has this turn now, even if it ended badly. Stamp it before
+        // anything else can fail, so a later reopen counts correctly.
+        if (pendingStamp) {
+          live = { covered: pendingStamp.covered, turns: pendingStamp.turns };
+          appendStamp(pendingStamp);
+          stamped = true;
+        }
         signal?.throwIfAborted();
         if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') throw Error(`AGY stopped: ${clean(String(result.stopReason))}`);
         const u = result.usage;
@@ -213,7 +325,14 @@ export default function agyExtension(pi: ExtensionAPI) {
         message.stopReason = result.stopReason === 'max_tokens' ? 'length' : 'stop';
         stream.push({ type: 'done', reason: message.stopReason, message });
       } catch (error) {
-        if (owns) try { await reset(); } catch (cleanup) { error = cleanup; }
+        // Escape keeps the AGY session: AGY retained the turn, so stamp it
+        // and leave the session usable for the next message.
+        if (owns && signal?.aborted && pendingStamp && !stamped) {
+          live = { covered: pendingStamp.covered, turns: pendingStamp.turns };
+          appendStamp(pendingStamp);
+          stamped = true;
+        }
+        if (owns && !signal?.aborted) try { await reset(); } catch (cleanup) { error = cleanup; }
         endBlocks();
         message.stopReason = signal?.aborted ? 'aborted' : 'error';
         message.errorMessage = signal?.aborted ? 'AGY cancelled' : error instanceof Error ? error.message : 'AGY failed';

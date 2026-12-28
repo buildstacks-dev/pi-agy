@@ -49,10 +49,12 @@ asking, and Pi can only relay a question when AGY chooses to ask one.
 ## A turn, step by step
 
 1. You send a message in Pi with an `agy/` model selected.
-2. The extension takes your latest message only. Earlier Pi messages, Pi's
-   system prompt and Pi's tool definitions are not sent.
+2. The extension takes your latest message. Earlier Pi messages are sent
+   only as restored context when AGY is missing them (see below); Pi's
+   system prompt and Pi's tool definitions are never sent.
 3. If no session is running, it starts `agy acp`, performs the ACP
-   `initialize` handshake, opens a session with `session/new`, then sets the
+   `initialize` handshake, then either reopens the stamped session with
+   `session/load` or opens a new one with `session/new`, and sets the
    mode (and model, if you picked a specific one) with
    `session/set_config_option`. AGY must confirm both before anything is
    prompted — if it reports a different mode or model, the turn fails rather
@@ -88,11 +90,45 @@ never see each other. (One connection can in principle host more than one
 session; this extension uses one process with one session.) Talking to `agy`
 in a terminal is another conversation again, separate from Pi's.
 
-A new, empty session starts whenever any of these happen: you change the
-model or the mode, move in Pi's session tree, cancel a turn, hit an error, or
-restart Pi. After one of those, AGY knows nothing about what came before —
-if something from earlier matters, say it again or put it in a file AGY reads
-itself, such as `AGENTS.md` in the folder.
+### Keeping AGY in step with Pi
+
+Each AGY reply appends a small stamp to the Pi session (a Pi custom entry,
+never sent to a model): the AGY session ID, how many turns that session
+has had, and how many Pi turns it covers. A turn stopped with Escape is
+stamped too, because AGY keeps the message it was given.
+
+When a turn starts without a usable live session, the extension reopens
+the stamped session with `session/load`. AGY replays its history as
+`session/update` notifications while no prompt is running; the extension
+counts the replayed turns and drops the updates, so nothing old reappears
+in Pi and no permission is asked again. Counting allows for image turns,
+whose user chunk AGY does not replay. Then:
+
+- **In step** (counts match, Pi no further ahead): continue in that session.
+- **AGY is behind** (Pi has turns AGY never saw, for example from another
+  model): the missed exchanges are prepended to the latest message in the
+  same session; if they don't all fit in about 16,000 characters, only
+  the most recent ones are sent.
+- **AGY is ahead** (its count differs from the stamp, including after it
+  shortened its own history, or Pi went back in the tree): start a new
+  session. A new session is sent the first message plus as many recent
+  exchanges as fit in the same limit, in the same prompt as the latest
+  message — what each side wrote, one line per tool call, no tool results,
+  thinking or older images, and no summaries. AGY is told to check the
+  files first, because going back in Pi doesn't undo file changes.
+- **Can't reopen** (no stamp, or AGY no longer has the session): a new
+  session, as above.
+
+Changing the model or mode reopens the same session and sets the new
+values there; AGY confirms them as usual.
+
+Whenever the AGY session in use is missing part of the chat, a notice
+built from what was actually sent stays on screen above the editor in
+the TUI. Where there is no screen (`pi -p`, Projects), it's the first line
+of the reply instead. Any failure while reopening or restoring falls back
+to sending the latest message on its own — restoring context must never
+stop a message reaching AGY. The full design, with the reasoning and the
+AGY behaviour it relies on, is in [context-sync.md](context-sync.md).
 
 ## Processes and cleanup
 
@@ -131,8 +167,11 @@ handshake — so there's nothing to work around.
 
 ## Limits that follow from the design
 
-- **No Pi context.** System prompt, tools and history stay in Pi, for the
-  reasons above.
+- **No Pi system context.** Pi's system prompt and tools stay in Pi, for
+  the reasons above. History reaches AGY only as its own session memory
+  or as the plain-text restore described above — Pi compaction summaries
+  and other models' messages can be included in that restore, and so may
+  be sent to Google.
 - **macOS and Linux only.** The launcher refuses Windows, requires an
   executable literally named `agy` at an absolute path
   (`~/.local/bin/agy`, or `PI_AGY_BIN`), and does no PATH search or fallback.
@@ -141,8 +180,9 @@ handshake — so there's nothing to work around.
 
 | File | Job |
 |---|---|
-| [extensions/agy.ts](../extensions/agy.ts) | Pi provider, `/agy-models`, `/agy-mode`, permission dialog, streaming into Pi. |
-| [src/native.ts](../src/native.ts) | One ACP session: handshake, mode/model confirmation, prompts, permission replies. |
+| [extensions/agy.ts](../extensions/agy.ts) | Pi provider, `/agy-models`, `/agy-mode`, permission dialog, streaming into Pi, session stamps and the context notice. |
+| [src/native.ts](../src/native.ts) | One ACP session: handshake, session open/reopen with turn counting, mode/model confirmation, prompts, permission replies. |
+| [src/context.ts](../src/context.ts) | Pure helpers: Pi messages to exchanges, catch-up selection within the character limit, notice wording. |
 | [src/wire.ts](../src/wire.ts) | JSON-RPC transport to the watchdog; timeouts and limits. |
 | [src/watchdog.ts](../src/watchdog.ts) | Owns the `agy` process group; cleans it up when Pi dies. |
 | [src/launch.ts](../src/launch.ts) | Validates the `agy` binary and builds its restricted environment. |

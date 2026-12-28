@@ -16,33 +16,49 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
   process.env.PI_AGY_BIN = binary;
   process.env.SYNTHETIC_API_KEY = 'not-for-agy';
   process.env.PI_CODING_AGENT_DIR = cwd;
-  const hooks = {}, commands = {}, dialogs = [], working = [], events = [];
+  const hooks = {}, commands = {}, dialogs = [], working = [], events = [], notices = [], statuses = {}, widgets = {};
+  // The Pi session as the extension sees it: branch entries (for stamps) and
+  // the conversation, which grows by one exchange per run like a real chat.
+  const entries = [], history = [{role:'user',content:'prior'}, {role:'assistant',content:[]}];
   let provider;
-  const ctx = { cwd, model:{provider:'agy',api:'agy-acp',id:'cli'}, hasUI:true, isProjectTrusted:()=>true,
-    ui:{ notify(){}, setStatus(){}, setWorkingMessage:text=>working.push(text), async select(title,options,config) {
+  const ctx = { cwd, mode:'tui', model:{provider:'agy',api:'agy-acp',id:'cli'}, hasUI:true, isProjectTrusted:()=>true,
+    sessionManager:{ getBranch:()=>entries },
+    ui:{ notify:(text,type)=>notices.push({text,type}), setStatus:(key,text)=>statuses[key]=text,
+      setWidget:(key,lines)=>widgets[key]=lines, setWorkingMessage:text=>working.push(text), async select(title,options,config) {
       dialogs.push({title,options,config});
       return answer(config.signal);
     } } };
-  extension({ on:(name,fn)=>hooks[name]=fn, registerCommand:(name,command)=>commands[name]=command.handler,
+  const register = () => extension({ on:(name,fn)=>hooks[name]=fn, registerCommand:(name,command)=>commands[name]=command.handler,
+    appendEntry:(customType,data)=>entries.push({type:'custom',customType,data}),
     registerProvider(name,config){ assert.equal(name,'agy'); provider=config; } });
+  register();
   const log = () => existsSync(`${cwd}/audit`) ? readFileSync(`${cwd}/audit`,'utf8').trim().split('\n').map(JSON.parse) : [];
-  const run = async (options={},content='hello',foreground=true) => {
+  const run = async (options={},content='hello',foreground=true,messages) => {
     if (foreground) hooks.turn_start({},ctx);
-    const stream = provider.streamSimple(ctx.model,{messages:[{role:'system',content:'private'},
-      {role:'user',content:'prior'}, {role:'assistant',content:[]},{role:'user',content}]},options);
+    const stream = provider.streamSimple(ctx.model,{messages: messages ??
+      [{role:'system',content:'private'}, ...history, {role:'user',content}]},options);
     const types=[];
     for await (const event of stream) {
       types.push(event.type);
       events.push(event);
     }
-    return {...await stream.result(), types};
+    const result = {...await stream.result(), types};
+    if (!messages) {
+      history.push({role:'user',content});
+      const reply = result.content?.filter(c=>c.type==='text').map(c=>c.text).join('\n');
+      if (reply) history.push({role:'assistant',content:[{type:'text',text:reply}]});
+    }
+    return result;
   };
+  // A Pi restart: extension memory gone, session entries and chat remain.
+  const restart = async () => { await hooks.session_shutdown(); register(); };
   t.after(async()=>{
     await hooks.session_shutdown();
     rmSync(cwd,{recursive:true,force:true});
     delete process.env.PI_AGY_BIN; delete process.env.SYNTHETIC_API_KEY; delete process.env.PI_CODING_AGENT_DIR;
   });
-  return {ctx,run,log,dialogs,working,commands,hooks,events,ids:()=>provider.models.map(m=>m.id)};
+  return {ctx,run,log,dialogs,working,commands,hooks,events,notices,statuses,widgets,entries,history,restart,
+    cwd, setScenario:s=>writeFileSync(`${cwd}/scenario`,s), ids:()=>provider.models.map(m=>m.id)};
 }
 
 test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage and session reuse',async t=>{
@@ -59,7 +75,12 @@ test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage
   assert(!launch.env.some(k=>k.startsWith('PI_') || k.includes('API_KEY')));
   assert.deepEqual(packets.map(p=>p.method),['initialize','session/new','session/set_config_option','session/prompt','session/prompt']);
   assert.equal(packets[2].params.value,'auto');
-  assert.deepEqual(packets.slice(3).map(p=>p.params.prompt),[[{type:'text',text:'replaced'}],[{type:'text',text:'hello'}]]);
+  // The first prompt restores the one earlier exchange; the second is in step.
+  assert.match(packets[3].params.prompt[0].text,/User: prior/);
+  assert.match(packets[3].params.prompt[0].text,/\[Latest message\]\nreplaced/);
+  assert.match(packets[3].params.prompt[0].text,/Check the current files/);
+  assert.deepEqual(packets[4].params.prompt,[{type:'text',text:'hello'}]);
+  assert.equal(f.widgets['agy-context'],undefined);
   assert.equal(f.dialogs.length,0);
 });
 
@@ -111,6 +132,9 @@ test('discovery sends no prompt, selection negotiates mode then model and tree r
   assert.deepEqual(f.log().filter(p=>p.method==='session/set_config_option').map(p=>p.params.value),['auto','plan','two']);
   await f.hooks.session_tree();
   await f.run();
+  // The tree move reopens the stamped session and re-applies plan + model two.
+  assert.deepEqual(f.log().filter(p=>p.method==='session/set_config_option').map(p=>p.params.value),['auto','plan','two','plan','two']);
+  assert(f.log().some(p=>p.method==='session/load'));
   assert.equal(f.log().filter(p=>p.method==='initialize').length,3);
 });
 
@@ -170,13 +194,17 @@ test('an image is sent to AGY as an ACP image block, with or without text',async
   const data=Buffer.from('fake-png-bytes').toString('base64');
   const result=await f.run({},[{type:'text',text:'look at this'},{type:'image',data,mimeType:'image/png'}]);
   assert.equal(result.stopReason,'stop');
-  assert.deepEqual(f.log().find(p=>p.method==='session/prompt').params.prompt,
-    [{type:'text',text:'look at this'},{type:'image',data,mimeType:'image/png'}]);
+  // The one earlier exchange is restored as text; the image travels as a block.
+  const firstPrompt=f.log().find(p=>p.method==='session/prompt').params.prompt;
+  assert.match(firstPrompt[0].text,/User: prior/);
+  assert.match(firstPrompt[0].text,/\[Latest message\]\nlook at this/);
+  assert.deepEqual(firstPrompt[1],{type:'image',data,mimeType:'image/png'});
   const second=fixture(t);
   const imageOnly=await second.run({},[{type:'image',data,mimeType:'image/webp'}]);
   assert.equal(imageOnly.stopReason,'stop');
-  assert.deepEqual(second.log().find(p=>p.method==='session/prompt').params.prompt,
-    [{type:'image',data,mimeType:'image/webp'}]);
+  const secondPrompt=second.log().find(p=>p.method==='session/prompt').params.prompt;
+  assert.equal(secondPrompt.at(-1).type,'image');
+  assert.match(secondPrompt[0].text,/User: prior/);
 });
 
 test('an unsupported or empty image is refused before AGY starts',async t=>{
@@ -237,6 +265,154 @@ test('permission details: only the text of an edit is shortened, and that is sai
   assert.equal(short.hidden,8000);
   assert.match(short.text,/8000 more characters/);
   assert.equal(permissionDetails({toolCallId:'x',name:'run_command',kind:'execute',rawInput:{CommandLine:'z'.repeat(5000)}}),undefined);
+});
+
+const promptTexts = f => f.log().filter(p=>p.method==='session/prompt')
+  .map(p=>p.params.prompt.filter(b=>b.type==='text').map(b=>b.text).join('\n'));
+const noticeOf = f => f.widgets['agy-context']?.[0];
+
+test('context sync, in step: a restart reopens the stamped session and sends only the latest message',async t=>{
+  const f=fixture(t);
+  assert.equal((await f.run({},'first')).stopReason,'stop');
+  assert.deepEqual(f.entries.at(-1).data,{sessionId:'s1',turns:1,covered:2,notice:undefined});
+  await f.restart();
+  assert.equal((await f.run({},'second')).stopReason,'stop');
+  assert(f.log().some(p=>p.method==='session/load'));
+  assert.equal(f.log().filter(p=>p.method==='session/new').length,1);
+  assert.equal(promptTexts(f).at(-1),'second');
+  assert.equal(noticeOf(f),undefined);
+});
+
+test('context sync, in step: Escape keeps the session and the next message just continues it',async t=>{
+  const f=fixture(t,'activity-cancel');
+  const controller=new AbortController();
+  const turn=f.run({signal:controller.signal},'long task');
+  await until(()=>f.events.some(e=>e.type==='thinking_delta'));
+  controller.abort();
+  assert.equal((await turn).stopReason,'aborted');
+  // The stopped turn was still given to AGY, so it is stamped.
+  assert.equal(f.entries.at(-1).data.turns,1);
+  assert.equal((await f.run({},'corrected')).stopReason,'stop');
+  assert.equal(promptTexts(f).at(-1),'corrected');
+  assert.equal(f.log().filter(p=>p.method==='initialize').length,1);
+  assert.equal(noticeOf(f),undefined);
+});
+
+test('context sync, AGY is behind: messages from another model are sent in the same session',async t=>{
+  const f=fixture(t);
+  await f.run({},'agy question');
+  f.history.push({role:'user',content:'other question'},{role:'assistant',content:[{type:'text',text:'other answer'}]});
+  await f.restart();
+  assert.equal((await f.run({},'back to agy')).stopReason,'stop');
+  const sent=promptTexts(f).at(-1);
+  assert.match(sent,/other question/);
+  assert.match(sent,/other answer/);
+  assert.match(sent,/\[Latest message\]\nback to agy/);
+  assert.doesNotMatch(sent,/User: prior/);
+  assert.equal(f.log().filter(p=>p.method==='session/new').length,1);
+  assert(f.log().some(p=>p.method==='session/load'));
+  assert.equal(noticeOf(f),undefined);
+});
+
+test('context sync, AGY is ahead: going back in the tree starts a new session',async t=>{
+  const f=fixture(t);
+  await f.run({},'turn one');
+  await f.run({},'turn two');
+  // Go back to just after turn one: later history and stamps leave the branch.
+  f.history.length=4;
+  f.entries.length=1;
+  await f.hooks.session_tree();
+  assert.equal((await f.run({},'earlier point')).stopReason,'stop');
+  assert(f.log().some(p=>p.method==='session/load'));
+  assert.equal(f.log().filter(p=>p.method==='session/new').length,2);
+  const sent=promptTexts(f).at(-1);
+  assert.match(sent,/User: prior/);
+  assert.match(sent,/turn one/);
+  assert.doesNotMatch(sent,/turn two/);
+  assert.equal(noticeOf(f),undefined);
+});
+
+test("context sync, can't reopen: a lost AGY session is rebuilt in a new one",async t=>{
+  const f=fixture(t);
+  await f.run({},'first');
+  f.setScenario('load-fails');
+  await f.restart();
+  assert.equal((await f.run({},'second')).stopReason,'stop');
+  assert(f.log().some(p=>p.method==='session/load'));
+  assert.equal(f.log().filter(p=>p.method==='session/new').length,2);
+  const sent=promptTexts(f).at(-1);
+  assert.match(sent,/User: prior/);
+  assert.match(sent,/first/);
+  assert.match(sent,/\[Latest message\]\nsecond/);
+  assert.equal(noticeOf(f),undefined);
+});
+
+test('context sync, shortened AGY history: a short turn count starts a new session',async t=>{
+  const f=fixture(t);
+  await f.run({},'one');
+  await f.run({},'two');
+  f.setScenario('load-short');
+  await f.restart();
+  assert.equal((await f.run({},'three')).stopReason,'stop');
+  assert.equal(f.log().filter(p=>p.method==='session/new').length,2);
+  assert.match(promptTexts(f).at(-1),/\[Latest message\]\nthree/);
+});
+
+test('context sync, too big: first plus recent exchanges, and the notice counts what was left out',async t=>{
+  const f=fixture(t);
+  const messages=[];
+  for (let i=0;i<12;i++) messages.push(
+    {role:'user',content:`MARKER-${i} ${'x'.repeat(2000)}`},
+    {role:'assistant',content:[{type:'text',text:`reply ${i}`}]});
+  messages.push({role:'user',content:'latest please'});
+  const result=await f.run({},{},true,messages);
+  assert.equal(result.stopReason,'stop');
+  const sent=promptTexts(f).at(-1);
+  const included=[...sent.matchAll(/MARKER-(\d+)/g)].map(m=>Number(m[1]));
+  assert(included.includes(0) && included.includes(11));
+  assert(!included.includes(5));
+  assert.equal(noticeOf(f),
+    `AGY started a new session. It has your first message and the last ${included.length-1} exchanges. ${12-included.length} exchanges in between were left out.`);
+  assert(sent.length < 18000);
+});
+
+test('context sync, behind and too big: most recent missed exchanges, notice counts the rest',async t=>{
+  const f=fixture(t);
+  await f.run({},'start');
+  for (let i=0;i<10;i++) f.history.push(
+    {role:'user',content:`OTHER-${i} ${'y'.repeat(2000)}`},
+    {role:'assistant',content:[{type:'text',text:`other reply ${i}`}]});
+  await f.restart();
+  assert.equal((await f.run({},'catch me up')).stopReason,'stop');
+  const sent=promptTexts(f).at(-1);
+  const included=[...sent.matchAll(/OTHER-(\d+)/g)].map(m=>Number(m[1]));
+  assert(included.includes(9) && !included.includes(0));
+  assert.equal(f.log().filter(p=>p.method==='session/new').length,1);
+  assert.equal(noticeOf(f),
+    `AGY was missing 10 exchanges. It now has the last ${included.length} of them; ${10-included.length} were left out.`);
+});
+
+test('context sync, catch-up failing: the turn still completes with only the latest message',async t=>{
+  const f=fixture(t);
+  const evil={role:'user',get content(){ throw Error('boom'); }};
+  const messages=[evil,{role:'assistant',content:[{type:'text',text:'old reply'}]},{role:'user',content:'latest only'}];
+  const result=await f.run({},{},true,messages);
+  assert.equal(result.stopReason,'stop');
+  assert.equal(promptTexts(f).at(-1),'latest only');
+  assert.equal(noticeOf(f),"AGY started a new session with only your latest message. It can't see anything above.");
+});
+
+test('context sync, no screen: the notice is the first line of the reply',async t=>{
+  const f=fixture(t);
+  f.ctx.mode='print';
+  f.ctx.hasUI=false;
+  const evil={role:'user',get content(){ throw Error('boom'); }};
+  const messages=[evil,{role:'assistant',content:[{type:'text',text:'old reply'}]},{role:'user',content:'latest only'}];
+  const result=await f.run({},{},true,messages);
+  assert.equal(result.stopReason,'stop');
+  const text=result.content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
+  assert.equal(text.split('\n')[0],"AGY started a new session with only your latest message. It can't see anything above.");
+  assert.match(text,/Ready ✓/);
 });
 
 test('a program that is not agy, or is missing, is refused before anything starts',async t=>{
