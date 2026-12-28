@@ -37,8 +37,7 @@ export class NativeSession {
   private cancelTimer?: NodeJS.Timeout;
   private counting = false;
   private replayTurns = 0;
-  private replayOpen = false;
-  private replayAgentDone = false;
+  private replayLast?: 'user' | 'agent' | 'activity';
 
   constructor(binary: string, readonly cwd: string) {
     this.wire = new Wire(validate({ binary, cwd }), packet => this.receive(packet), () => this.fail());
@@ -72,17 +71,19 @@ export class NativeSession {
   }
 
   /** Reopen an earlier session and count its turns from the replay. AGY
-   * replays one chunk per message; an image turn may lose its user chunk, so
-   * an agent reply that follows a finished reply also starts a turn. Replay
-   * arrives while no prompt is active, so it never reaches Pi. */
+   * replays each user message, tool call and piece of reply text as one
+   * update. A turn can be text, tool, text, so a tool call never starts one.
+   * An image-only turn loses its user chunk: its reply then directly follows
+   * the previous reply. If it began with a tool call it can't be told apart
+   * and is missed, which makes the count short and starts a new session.
+   * Replay arrives while no prompt is active, so it never reaches Pi. */
   async load(sessionId: string, mode: Mode, model?: string) {
     const init = await this.wire.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
     if (init.protocolVersion !== 1) throw Error('ACP v1 required');
     this.id = sessionId;
     this.counting = true;
     this.replayTurns = 0;
-    this.replayOpen = false;
-    this.replayAgentDone = false;
+    this.replayLast = undefined;
     let session: Packet;
     try {
       session = await this.wire.call('session/load', { sessionId, cwd: this.cwd, mcpServers: [] });
@@ -96,16 +97,13 @@ export class NativeSession {
     const kind = update.sessionUpdate;
     if (kind === 'user_message_chunk') {
       this.replayTurns++;
-      this.replayOpen = true;
-      this.replayAgentDone = false;
-    } else if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' ||
-        kind === 'tool_call' || kind === 'tool_call_update') {
-      if (!this.replayOpen || this.replayAgentDone) {
-        this.replayTurns++;
-        this.replayOpen = true;
-        this.replayAgentDone = false;
-      }
-      if (kind === 'agent_message_chunk') this.replayAgentDone = true;
+      this.replayLast = 'user';
+    } else if (kind === 'agent_message_chunk') {
+      if (!this.replayLast || this.replayLast === 'agent') this.replayTurns++;
+      this.replayLast = 'agent';
+    } else if (kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
+      if (!this.replayLast) this.replayTurns++;
+      this.replayLast = 'activity';
     }
   }
 

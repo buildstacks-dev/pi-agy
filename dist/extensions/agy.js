@@ -86,8 +86,12 @@ export default function agyExtension(pi) {
                 const data = entry.data;
                 if (typeof data?.sessionId === 'string' && data.sessionId &&
                     Number.isSafeInteger(data.turns) && data.turns >= 0 &&
-                    Number.isSafeInteger(data.covered) && data.covered >= 0)
-                    return data;
+                    Number.isSafeInteger(data.covered) && data.covered >= 0) {
+                    // A later stamp for this AGY session on another branch means AGY
+                    // is ahead of this point, whatever the replay count says.
+                    const latest = ctx.sessionManager.getEntries().findLast(e => e.type === 'custom' && e.customType === 'agy-context' && e.data?.sessionId === data.sessionId);
+                    return latest?.id === entry.id ? data : undefined;
+                }
                 return undefined;
             }
         }

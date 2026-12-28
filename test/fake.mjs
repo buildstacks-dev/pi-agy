@@ -24,12 +24,21 @@ if (['tree','stubborn','hang','crash'].includes(scenario)) {
 }
 let sessionId = 'local';
 const send = data => console.log(JSON.stringify({jsonrpc:'2.0', ...data}));
-const update = update => send({method:'session/update',params:{sessionId,update}});
+// What AGY would replay of the running turn: adjacent text is one message, each tool call appears once.
+let record;
+const update = update => {
+  const {sessionUpdate:kind, toolCallId} = update;
+  if (record && (kind === 'agent_message_chunk' ? record.at(-1) !== 'text' : kind === 'tool_call' && !record.includes(toolCallId))) {
+    record.push(kind === 'tool_call' ? toolCallId : 'text');
+    writeStore(sessionId, stored);
+  }
+  send({method:'session/update',params:{sessionId,update}});
+};
 const response = (id,result) => send({id,result});
 const values = {mode:'default', model:'one'};
 const configOptions = () => Object.entries(values).map(([id,currentValue])=>({id,currentValue,type:'select',
   options:(id === 'model' ? ['one','two'] : scenario === 'unsupported' ? ['default'] : ['default','auto','plan']).map(value=>({value}))}));
-let turn, remaining, promptsSeen = 0;
+let turn, remaining, stored, promptsSeen = 0;
 function finish() {
   update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Ready ✓'}});
   response(turn,{stopReason:'end_turn',usage:{inputTokens:2,outputTokens:3,totalTokens:5}});
@@ -66,7 +75,8 @@ for await (const line of createInterface({input:process.stdin})) {
     const replay = scenario === 'load-short' ? turns.slice(0,-1) : turns;
     for (const turn of replay) {
       if (turn.userText) update({sessionUpdate:'user_message_chunk',content:{type:'text',text:'earlier prompt'}});
-      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Ready ✓'}});
+      for (const step of turn.steps) update(step === 'text' ? {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'earlier reply'}}
+        : {sessionUpdate:'tool_call',toolCallId:step,title:'earlier tool',status:'completed'});
     }
     response(id,{sessionId,configOptions:configOptions()});
   }
@@ -78,8 +88,10 @@ for await (const line of createInterface({input:process.stdin})) {
   } else if (method === 'session/prompt') {
     turn = id;
     promptsSeen++;
-    const stored = readStore(params.sessionId) ?? [];
-    stored.push({userText: params.prompt.some(b => b.type === 'text' && b.text?.trim())});
+    stored = readStore(params.sessionId) ?? [];
+    record = [];
+    // Real AGY drops the user message only when the prompt has no text.
+    stored.push({userText: params.prompt.some(b => b.type === 'text' && b.text?.trim()), steps: record});
     writeStore(params.sessionId, stored);
     if (scenario === 'crash') process.exit(3);
     else if (scenario === 'hang') continue;

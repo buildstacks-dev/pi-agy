@@ -20,17 +20,17 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
   const hooks = {}, commands = {}, dialogs = [], working = [], events = [], notices = [], statuses = {}, widgets = {}, descriptions = {};
   // The Pi session as the extension sees it: branch entries (for stamps) and
   // the conversation, which grows by one exchange per run like a real chat.
-  const entries = [], history = [{role:'user',content:'prior'}, {role:'assistant',content:[]}];
+  const entries = [], allEntries = [], history = [{role:'user',content:'prior'}, {role:'assistant',content:[]}];
   let provider;
   const ctx = { cwd, mode:'tui', model:{provider:'agy',api:'agy-acp',id:'cli'}, hasUI:true, isProjectTrusted:()=>true,
-    sessionManager:{ getBranch:()=>entries },
+    sessionManager:{ getBranch:()=>entries, getEntries:()=>allEntries },
     ui:{ notify:(text,type)=>notices.push({text,type}), setStatus:(key,text)=>statuses[key]=text,
       setWidget:(key,lines)=>widgets[key]=lines, setWorkingMessage:text=>working.push(text), async select(title,options,config) {
       dialogs.push({title,options,config});
       return answer(config.signal);
     } } };
   const register = () => extension({ on:(name,fn)=>hooks[name]=fn, registerCommand:(name,command)=>{ commands[name]=command.handler; descriptions[name]=command.description; },
-    appendEntry:(customType,data)=>entries.push({type:'custom',customType,data}),
+    appendEntry:(customType,data)=>{ const entry={id:`e${allEntries.length}`,type:'custom',customType,data}; entries.push(entry); allEntries.push(entry); },
     registerProvider(name,config){ assert.equal(name,'agy'); provider=config; } });
   register();
   const log = () => existsSync(`${cwd}/audit`) ? readFileSync(`${cwd}/audit`,'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -58,7 +58,7 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
     rmSync(cwd,{recursive:true,force:true});
     delete process.env.PI_AGY_BIN; delete process.env.SYNTHETIC_API_KEY; delete process.env.PI_CODING_AGENT_DIR;
   });
-  return {ctx,run,log,dialogs,working,commands,hooks,events,notices,statuses,widgets,descriptions,entries,history,restart,
+  return {ctx,run,log,dialogs,working,commands,hooks,events,notices,statuses,widgets,descriptions,entries,allEntries,history,restart,
     cwd, setScenario:s=>writeFileSync(`${cwd}/scenario`,s), ids:()=>provider.models.map(m=>m.id)};
 }
 
@@ -361,22 +361,26 @@ test('context sync, AGY is behind: messages from another model are sent in the s
   assert.equal(noticeOf(f),undefined);
 });
 
-test('context sync, AGY is ahead: going back in the tree starts a new session',async t=>{
-  const f=fixture(t);
-  await f.run({},'turn one');
-  await f.run({},'turn two');
-  // Go back to just after turn one: later history and stamps leave the branch.
-  f.history.length=4;
-  f.entries.length=1;
-  await f.hooks.session_tree();
-  assert.equal((await f.run({},'earlier point')).stopReason,'stop');
-  assert(f.log().some(p=>p.method==='session/load'));
-  assert.equal(f.log().filter(p=>p.method==='session/new').length,2);
-  const sent=promptTexts(f).at(-1);
-  assert.match(sent,/User: prior/);
-  assert.match(sent,/turn one/);
-  assert.doesNotMatch(sent,/turn two/);
-  assert.equal(noticeOf(f),undefined);
+test('context sync, AGY is ahead: going back in the tree or forking starts a new session',async t=>{
+  for (const fork of [false,true]) {
+    const f=fixture(t);
+    await f.run({},'turn one');
+    await f.run({},'turn two');
+    // Go back to just after turn one: later history and stamps leave the branch.
+    f.history.length=4;
+    f.entries.length=1;
+    // A fork is a new Pi session without the later stamp, so only the replay count shows it.
+    if (fork) f.allEntries.length=1;
+    await f.hooks.session_tree();
+    assert.equal((await f.run({},'earlier point')).stopReason,'stop');
+    assert.equal(f.log().some(p=>p.method==='session/load'),fork);
+    assert.equal(newSessions(f),2);
+    const sent=promptTexts(f).at(-1);
+    assert.match(sent,/User: prior/);
+    assert.match(sent,/turn one/);
+    assert.doesNotMatch(sent,/turn two/);
+    assert.equal(noticeOf(f),undefined);
+  }
 });
 
 test("context sync, can't reopen: a lost AGY session is rebuilt in a new one",async t=>{
@@ -578,6 +582,63 @@ test('context sync, unconfirmed cleanup while reopening: no second AGY is starte
   assert.equal(f.log().filter(p=>p.method==='initialize').length,2);
   // Let the fixture close: this extension instance rightly refuses to.
   f.hooks.session_shutdown=async()=>{};
+});
+
+const picture={type:'image',data:Buffer.from('fake').toString('base64'),mimeType:'image/png'};
+
+test('context sync, replay count: turns of text, tool, text and image turns still reopen the same session',async t=>{
+  const f=fixture(t,'activity');
+  const contents=['one','two',[{type:'text',text:'look'},picture],[picture],[picture],'last'];
+  for (const [i,content] of contents.entries()) {
+    assert.equal((await f.run({},content)).stopReason,'stop');
+    assert.equal(f.entries.at(-1).data.turns,i+1);
+    await f.restart();
+  }
+  assert.equal((await f.run({},'after')).stopReason,'stop');
+  assert.equal(f.log().filter(p=>p.method==='session/load').length,contents.length);
+  assert.equal(newSessions(f),1);
+  assert.equal(promptTexts(f).at(-1),'after');
+});
+
+test('context sync, stopped turn: a partial reply still counts once after a restart',async t=>{
+  const f=fixture(t,'activity-cancel');
+  const controller=new AbortController();
+  const turn=f.run({signal:controller.signal},'long task');
+  await until(()=>f.events.some(e=>e.type==='thinking_delta'));
+  controller.abort();
+  await turn;
+  await f.restart();
+  f.setScenario('activity');
+  assert.equal((await f.run({},'corrected')).stopReason,'stop');
+  assert.equal(newSessions(f),1);
+  assert.equal(promptTexts(f).at(-1),'corrected');
+});
+
+test('context sync, AGY ahead by an image-only turn: going back or forking starts a new session',async t=>{
+  // 'normal' replies tool first, which a replay can't show; Pi's own stamps do.
+  // A fork has no later stamp, so there the reply after a reply gives it away.
+  for (const [scenario,fork] of [['normal',false],['activity',false],['activity',true]]) {
+    const f=fixture(t,scenario);
+    await f.run({},'turn one');
+    await f.run({},[picture]);
+    f.history.length=4;
+    f.entries.length=1;
+    if (fork) f.allEntries.length=1;
+    await f.hooks.session_tree();
+    assert.equal((await f.run({},'earlier point')).stopReason,'stop');
+    assert.equal(newSessions(f),2);
+    assert.match(promptTexts(f).at(-1),/User: turn one/);
+  }
+});
+
+test('context sync, an image-only turn that began with a tool: a short count is safe',async t=>{
+  const f=fixture(t);
+  await f.run({},'one');
+  await f.run({},[picture]);
+  await f.restart();
+  assert.equal((await f.run({},'next')).stopReason,'stop');
+  assert.equal(newSessions(f),2);
+  assert.match(promptTexts(f).at(-1),/User: one[^]*\[image\][^]*\[Latest message\]\nnext/);
 });
 
 test('/agy-mode says it keeps the conversation, and does',async t=>{

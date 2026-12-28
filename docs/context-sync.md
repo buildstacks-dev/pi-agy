@@ -78,7 +78,9 @@ Since then, against the real signed-in AGY:
 
 - Changing the model and the mode in a reopened session works: AGY confirms both, and the conversation is still there. So a model or mode change reopens the same session instead of starting a new one.
 - Reopening replays the history as session updates while no prompt is running, and asks for no permissions. The extension drops those updates, so old text and permission questions don't appear in Pi again.
-- A turn with an image loses its user chunk in the replay, although the reply is there. Turn counting therefore also counts an agent reply that follows a finished reply. If the counted turns don't match the stamp either way, we start a new session.
+- A turn replays in full: the user message, then each piece of reply text and each tool call in order. So a tool call or more text after a tool call never counts as a new turn.
+- A turn with only an image loses its user message in the replay, although the reply is there. (An image sent with text keeps it.) Counting therefore also counts reply text that directly follows other reply text. If an image-only turn began with a tool call, the replay can't show where it starts, so the count is short and we start a new session.
+- Going back in the tree is also caught from Pi's own stamps: if a later stamp for the same AGY session exists on another branch, AGY is ahead. A fork doesn't carry those later stamps, so if the only turn after the fork point was an image-only one that began with a tool call, we can't tell that AGY is ahead.
 - We could not make AGY shorten its own history without spending a lot of quota, so that case is untested. A shortened history would count fewer turns than the stamp, which starts a new session — the safe fallback above.
 
 The fake-AGY tests cover every row in the table, a catch-up that is too big, and reopening or catch-up failing. Live checks in Pi covered a restart, Escape then a corrected message, going back in the tree, forking, and switching to another AGY model and back, plus the notice staying on screen in the TUI and appearing as the first line with `pi -p`.

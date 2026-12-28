@@ -101,8 +101,11 @@ When a turn starts without a usable live session, the extension reopens
 the stamped session with `session/load`. AGY replays its history as
 `session/update` notifications while no prompt is running; the extension
 counts the replayed turns and drops the updates, so nothing old reappears
-in Pi and no permission is asked again. Counting allows for image turns,
-whose user chunk AGY does not replay. Then:
+in Pi and no permission is asked again. A turn can replay as
+text, tool call, text, so tool calls never start a turn. Counting allows
+for image-only turns, whose user message AGY does not replay. A later
+stamp for the same AGY session elsewhere in Pi's session tree also shows
+that AGY is ahead. Then:
 
 - **In step** (counts match, Pi no further ahead): continue in that session.
 - **AGY is behind** (Pi has turns AGY never saw, for example from another
