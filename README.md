@@ -38,9 +38,8 @@ installed, unmodified, as `agy acp`, and talks to it over its standard input
 and output using the [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) — the interface AGY offers to other apps. The extension speaks ACP to a
 local program and makes no network calls of its own: it calls no Google
-model API, and your AGY sign-in stays inside `agy`. AGY also gets only a short list of environment variables, not Pi's, so
-API keys in your environment aren't passed on. When a session ends, AGY and
-the programs it started are stopped, even if Pi is killed.
+model API, and your AGY sign-in stays inside `agy`. When a session
+ends, AGY and the programs it started are stopped, even if Pi is killed.
 
 [How it works in detail](docs/architecture.md) covers the turn flow, session
 behaviour and cleanup.
@@ -51,6 +50,36 @@ interface through ACP. They prohibit using its credentials in other software,
 using it as a raw model proxy, and sharing an account between people. Terms
 change, and this is not legal advice. Your use of AGY remains subject to
 them, including how Google may use your conversations.
+
+### What AGY gets from your environment
+
+If a tool like `uv` works in your terminal, AGY needs the same search path
+to find it. On some networks it also needs a proxy or a custom certificate.
+Pi passes these settings to AGY when it starts:
+
+- **`PATH`**, so it can find your tools. Empty and relative entries are
+  dropped, and the usual system and Homebrew folders are added at the end if
+  missing. AGY can add its own tools to the front of the list.
+- **Proxy settings**, if set: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+  `NO_PROXY`, in upper or lower case. A proxy address can contain a password,
+  and AGY and the programs it runs will see it.
+- **Certificate settings**, if set: `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO` and
+  `NODE_EXTRA_CA_CERTS`.
+- **The basics**: `HOME`, `LANG` (always `en_US.UTF-8`), `SSH_CONNECTION`, and
+  on Linux, outside SSH, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`.
+
+AGY still controls network access. For example, on macOS with AGY 1.6.4,
+a command could reach a local proxy after approval in `/agy-mode default`,
+but couldn't reach it in Auto mode.
+
+Pi leaves out other variables, including API keys, tokens and `SSH_AUTH_SOCK`.
+Without that last one, `git push` over SSH may fail if your key needs an SSH
+agent.
+
+This keeps keys from being handed to AGY by accident. It is not a security
+boundary: AGY runs as you and can still read files in your home folder,
+including saved logins.
 
 ### What AGY controls, not Pi
 
