@@ -165,10 +165,30 @@ test('abort while reviewing cancels ACP, closes the dialog and ignores late appr
   assert(!f.log().some(p=>p.result?.outcome?.optionId));
 });
 
-test('background, image, aborted, and untrusted requests never launch AGY',async t=>{
+test('an image is sent to AGY as an ACP image block, with or without text',async t=>{
+  const f=fixture(t);
+  const data=Buffer.from('fake-png-bytes').toString('base64');
+  const result=await f.run({},[{type:'text',text:'look at this'},{type:'image',data,mimeType:'image/png'}]);
+  assert.equal(result.stopReason,'stop');
+  assert.deepEqual(f.log().find(p=>p.method==='session/prompt').params.prompt,
+    [{type:'text',text:'look at this'},{type:'image',data,mimeType:'image/png'}]);
+  const second=fixture(t);
+  const imageOnly=await second.run({},[{type:'image',data,mimeType:'image/webp'}]);
+  assert.equal(imageOnly.stopReason,'stop');
+  assert.deepEqual(second.log().find(p=>p.method==='session/prompt').params.prompt,
+    [{type:'image',data,mimeType:'image/webp'}]);
+});
+
+test('an unsupported or empty image is refused before AGY starts',async t=>{
+  const f=fixture(t);
+  assert.equal((await f.run({},[{type:'image',data:'eA==',mimeType:'image/tiff'}])).stopReason,'error');
+  assert.equal((await f.run({},[{type:'image',data:'',mimeType:'image/png'}])).stopReason,'error');
+  assert.deepEqual(f.log(),[]);
+});
+
+test('background, aborted, and untrusted requests never launch AGY',async t=>{
   const f=fixture(t);
   assert.equal((await f.run({},'background',false)).stopReason,'error');
-  assert.equal((await f.run({},[{type:'image'}])).stopReason,'error');
   assert.equal((await f.run({signal:AbortSignal.abort()})).stopReason,'aborted');
   f.ctx.isProjectTrusted=()=>false;
   assert.equal((await f.run()).stopReason,'error');

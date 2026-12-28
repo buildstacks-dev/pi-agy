@@ -1,7 +1,7 @@
 {
   "name": "@buildstacks-dev/pi-agy",
   "version": "0.2.0-beta.1",
-  "description": "Use Google's Antigravity CLI (AGY) as a model in Pi, over the Agent Client Protocol. Unofficial.",
+  "description": "Use Google's Antigravity CLI (AGY) as a model in Pi, over the Agent Client Protocol.",
   "type": "module",
   "license": "MIT",
   "author": "Bikram Gupta",
@@ -32,7 +32,8 @@
   "files": [
     "dist/**/*",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "docs/architecture.md"
   ],
   "scripts": {
     "link-host": "node ./scripts/link-host.mjs",

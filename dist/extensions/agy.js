@@ -173,15 +173,23 @@ export default function agyExtension(pi) {
                 const last = context.messages.at(-1);
                 if (last?.role !== 'user')
                     throw Error('AGY expects a new user message');
+                // AGY advertises ACP promptCapabilities.image, so images go over the
+                // wire as ACP image blocks rather than being saved to a file first.
+                const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+                const images = [];
                 const text = typeof last.content === 'string' ? last.content : last.content.map(part => {
-                    if (part.type !== 'text')
-                        throw Error('AGY currently accepts text only');
-                    return part.text;
-                }).join('\n');
+                    if (part.type === 'text')
+                        return part.text;
+                    if (part.type !== 'image' || !imageTypes.has(part.mimeType) || typeof part.data !== 'string' || !part.data)
+                        throw Error('AGY accepts text and PNG, JPEG, GIF or WebP images');
+                    images.push({ type: 'image', data: part.data, mimeType: part.mimeType });
+                    return '';
+                }).filter(Boolean).join('\n');
                 const payload = { text };
                 const request = await options.onPayload?.(payload, model) ?? payload;
-                if (typeof request !== 'object' || !('text' in request) || typeof request.text !== 'string' || !request.text.trim())
-                    throw Error('Expected a text prompt');
+                if (typeof request !== 'object' || !('text' in request) || typeof request.text !== 'string' ||
+                    (!request.text.trim() && !images.length))
+                    throw Error('Expected a text or image prompt');
                 signal?.throwIfAborted();
                 busy = owns = true;
                 signal?.addEventListener('abort', abort, { once: true });
@@ -197,7 +205,8 @@ export default function agyExtension(pi) {
                 signal?.throwIfAborted();
                 ctx.ui.setWorkingMessage('AGY…');
                 stream.push({ type: 'start', partial: message });
-                const result = await client.prompt(request.text, update, review(ctx));
+                const blocks = [...(request.text.trim() ? [{ type: 'text', text: request.text }] : []), ...images];
+                const result = await client.prompt(blocks, update, review(ctx));
                 await events;
                 signal?.throwIfAborted();
                 if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens')
@@ -240,7 +249,7 @@ export default function agyExtension(pi) {
         pi.registerProvider('agy', {
             name: 'Antigravity CLI', api: 'agy-acp', baseUrl: 'acp://local', apiKey: 'local-cli', streamSimple,
             models: ['cli', ...ids.filter(id => id !== 'cli' && /^[\w.-]+$/.test(id))].map(id => ({
-                id, name: id === 'cli' ? 'AGY · CLI default' : `AGY · ${id}`, input: ['text'], reasoning: false,
+                id, name: id === 'cli' ? 'AGY · CLI default' : `AGY · ${id}`, input: ['text', 'image'], reasoning: false,
                 contextWindow: 1048576, maxTokens: 65536, cost,
             })),
         });

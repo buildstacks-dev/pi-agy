@@ -1,0 +1,149 @@
+# Architecture
+
+This extension lets Pi use Google's Antigravity agent without asking Pi to
+become a Google model client. It does that by delegating to the Antigravity CLI, `agy`.
+
+| Name | What it is |
+|---|---|
+| **`agy` CLI** | The `agy` program installed on your machine. It owns the agent loop, the tools, the model choice and the permission policy. |
+| **ACP** | The [Agent Client Protocol](https://agentclientprotocol.com) — JSON-RPC over a program's standard input and output. It is the interface `agy acp` offers to other programs, and the only interface this extension uses. |
+
+The extension never performs an OAuth flow and
+never receives AGY credentials.
+
+## The shape of it
+
+```
+You ── chat ──> Pi ── latest message ──> this extension ── ACP ──> agy acp
+                  ^                                                    |
+                  └────── reply text, tool activity, ──────────────────┘
+                           permission questions
+```
+
+Pi stays the surface you type into. AGY stays the agent that does the work.
+The extension is the adapter between Pi's provider interface and ACP, and it
+is deliberately thin: it forwards one user message at a time and renders what
+comes back.
+
+## What runs, and who owns what
+
+When you pick an `agy/` model, the extension starts the installed `agy` binary
+as `agy acp` in your project folder. Nothing is patched, wrapped at the binary
+level, or reimplemented — it's the same program you'd run yourself.
+
+That split decides who controls what:
+
+- **AGY controls** the model, the agent loop, which tools exist, what Auto /
+  Default / Plan mean, and when to ask for permission. Your AGY settings and
+  your `agy login` session apply, exactly as in a terminal.
+- **Pi controls** the conversation view, the `/model` list, and the dialog it
+  shows you when AGY asks for permission.
+- **This extension controls** only the transport: starting and stopping the
+  process, speaking ACP, and translating between ACP events and Pi events.
+
+Because AGY runs its own tools, Pi's system prompt, Pi's tools and Pi's
+permission or auto-mode settings do not reach it. It
+is also why the README's warning exists: in Auto mode, AGY can act without
+asking, and Pi can only relay a question when AGY chooses to ask one.
+
+## A turn, step by step
+
+1. You send a message in Pi with an `agy/` model selected.
+2. The extension takes your latest message only. Earlier Pi messages, Pi's
+   system prompt and Pi's tool definitions are not sent.
+3. If no session is running, it starts `agy acp`, performs the ACP
+   `initialize` handshake, opens a session with `session/new`, then sets the
+   mode (and model, if you picked a specific one) with
+   `session/set_config_option`. AGY must confirm both before anything is
+   prompted — if it reports a different mode or model, the turn fails rather
+   than running under settings you didn't choose.
+4. Your message goes out as a `session/prompt`: one text block, plus an ACP
+   image block for each image you pasted. AGY advertises
+   `promptCapabilities: { image: true }` in its ACP handshake, so images
+   travel over the wire as base64 blocks — they aren't saved to a file first.
+5. AGY streams `session/update` events back. Text chunks become Pi text;
+   each tool call becomes a one-line activity entry (`AGY · <title>`), marked
+   `(failed)` if AGY reports failure, and kept separate from the reply text.
+6. If AGY wants permission, it sends `session/request_permission`. The
+   extension shows you the actual action — for a command, the command line
+   and its parameters — with **Reject once** first and **Allow once** second.
+   It answers by ACP option *kind*, never by trusting the label on a button,
+   because labels can lie. Anything unclear, oversized, duplicated, or asked
+   with nobody available to answer is cancelled rather than approved.
+7. The turn ends with AGY's stop reason and, when AGY reports it, token usage.
+   AGY does not report cost, so Pi shows zero.
+
+## Sessions and memory
+
+AGY remembers a running session, so follow-up messages build on earlier ones
+even though Pi only sends the latest message each time. That memory belongs
+to the AGY session, not to Pi's conversation.
+
+The CLI you type into and ACP are two front ends to AGY: one for a human,
+one for a program. A program connects, calls `session/new`, and AGY returns
+a session ID; every later prompt, update and permission question carries
+that ID, so AGY knows which conversation it belongs to. A second program —
+or a second Pi — gets its own connection and its own session, and the two
+never see each other. (One connection can in principle host more than one
+session; this extension uses one process with one session.) Talking to `agy`
+in a terminal is another conversation again, separate from Pi's.
+
+A new, empty session starts whenever any of these happen: you change the
+model or the mode, move in Pi's session tree, cancel a turn, hit an error, or
+restart Pi. After one of those, AGY knows nothing about what came before —
+if something from earlier matters, say it again or put it in a file AGY reads
+itself, such as `AGENTS.md` in the folder.
+
+## Processes and cleanup
+
+Two helper layers sit between Pi and AGY:
+
+- `src/wire.ts` speaks ACP/JSON-RPC to a watchdog process and enforces one
+  outstanding request at a time, an 8 MB line limit, and a 15-second startup
+  timeout (prompts themselves are not timed out).
+- `src/watchdog.ts` is a small detached Node process that actually spawns
+  `agy acp` in its own process group. It learns that Pi has died through the
+  Node IPC channel closing — which happens even if Pi is killed with
+  SIGKILL — and then terminates the whole AGY process group, escalating to
+  SIGKILL until no member remains. Session shutdown takes the same path.
+
+So closing Pi, or Pi dying, does not leave an `agy` running behind you.
+
+## What the extension sends AGY, and what it doesn't
+
+AGY is started with a short, fixed environment — `HOME`, a fixed `PATH`,
+`LANG`, and on Linux the session-bus variables it needs to find your sign-in
+(plus `SSH_CONNECTION`, which AGY uses to select its headless profile). Pi's
+environment, including any API keys in it, is not inherited.
+
+And the boundary the whole design rests on: the extension speaks ACP to a
+local program and nothing else. It makes no network calls, calls no Google
+model API, and reads, copies or stores no AGY credential. Your sign-in stays
+inside `agy`, where `agy login` put it. That is what keeps the extension a
+client of the CLI rather than a proxy for the model behind it — which is the
+distinction [Google's Antigravity terms](https://antigravity.google/terms/)
+draw. Those terms are Google's to change and this document isn't legal
+advice; your use of AGY stays subject to them.
+
+A prompt is text plus any images you pasted, sent as ACP text and image
+blocks (PNG, JPEG, GIF or WebP). AGY supports them — it says so in its ACP
+handshake — so there's nothing to work around.
+
+## Limits that follow from the design
+
+- **No Pi context.** System prompt, tools and history stay in Pi, for the
+  reasons above.
+- **macOS and Linux only.** The launcher refuses Windows, requires an
+  executable literally named `agy` at an absolute path
+  (`~/.local/bin/agy`, or `PI_AGY_BIN`), and does no PATH search or fallback.
+
+## Code map
+
+| File | Job |
+|---|---|
+| [extensions/agy.ts](../extensions/agy.ts) | Pi provider, `/agy-models`, `/agy-mode`, permission dialog, streaming into Pi. |
+| [src/native.ts](../src/native.ts) | One ACP session: handshake, mode/model confirmation, prompts, permission replies. |
+| [src/wire.ts](../src/wire.ts) | JSON-RPC transport to the watchdog; timeouts and limits. |
+| [src/watchdog.ts](../src/watchdog.ts) | Owns the `agy` process group; cleans it up when Pi dies. |
+| [src/launch.ts](../src/launch.ts) | Validates the `agy` binary and builds its restricted environment. |
+| [src/permission.ts](../src/permission.ts) | Picks allow/reject option IDs by kind; trims oversized permission prompts. |

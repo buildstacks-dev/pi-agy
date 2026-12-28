@@ -1,34 +1,24 @@
-# AGY for Pi
+# AGY ACP extension for Pi
 
-> **Beta, and unofficial.** Not made or endorsed by Google.
+Use Google's Antigravity agent from inside Pi. This is a beta release.
 
-> [!WARNING]
-> **AGY starts in Auto mode and can change files outside your project without asking.** In our tests, AGY 1.6.4 edited a file outside the working folder and sent no permission request. AGY runs its own tools as you, so Pi's tool settings and Pi permission or auto-mode extensions **do not see or stop them**. Pi can only ask you when AGY itself asks. Use it in folders you trust, or run Pi in a container. `/agy-mode default` uses AGY's own permission settings instead of Auto, but some edits may still not ask.
-
-Pick an `agy/` model in Pi's `/model` list and chat normally. Google's [Antigravity CLI](https://antigravity.google/docs/cli), `agy`, does the work with its own agent, tools and sign-in. Pi shows the conversation.
+Pick an `agy/` model in Pi's `/model` list and chat normally. Google's
+[Antigravity CLI](https://antigravity.google/docs/cli), `agy`, does the work
+with its own agent, tools and sign-in, and Pi shows the conversation.
 
 ![AGY answering in Pi](https://raw.githubusercontent.com/buildstacks-dev/pi-agy/main/docs/screenshot.png)
 
-## How it uses AGY
-
-The extension starts the `agy` program you installed, unmodified, as `agy acp`, and talks to it over standard input and output using the [Agent Client Protocol](https://agentclientprotocol.com) (ACP), the interface AGY offers to other apps.
-
-- It never reads, copies or passes on your AGY sign-in, and never calls Google's model API itself.
-- It does not feed AGY's model into Pi's agent. AGY keeps its own agent loop and tools.
-- AGY gets a short list of environment variables, not Pi's. API keys in your environment are not passed on.
-- When a session ends, AGY and the programs it started are stopped, even if Pi is killed.
-
-Google's [Antigravity terms](https://antigravity.google/terms/), read on 27 December 2026, permit wrapping the unmodified program with another interface through ACP. They prohibit using its credentials in other software, using it as a raw model proxy, and sharing an account between people. Terms change, and this is not legal advice. Your use of AGY remains subject to them, including how Google may use your conversations.
-
 ## Install
 
-You need Pi 1.11 or later, Node 22.19 or later, macOS or Linux, and AGY. Sign in with `agy login` first.
+You need Pi 1.11 or later, Node 22.19 or later, macOS or Linux, and AGY.
+Sign in first with `agy login`.
 
 ```bash
-pi install git:github.com/buildstacks-dev/pi-agy
+pi install npm:@buildstacks-dev/pi-agy@beta
 ```
 
-Quit Pi and start it again. AGY is expected at `~/.local/bin/agy`; set `PI_AGY_BIN` to an absolute path if yours is elsewhere.
+Quit Pi and start it again. AGY is expected at `~/.local/bin/agy`; set
+`PI_AGY_BIN` to an absolute path if yours is elsewhere.
 
 ## Use
 
@@ -36,26 +26,64 @@ Quit Pi and start it again. AGY is expected at `~/.local/bin/agy`; set `PI_AGY_B
 - **`/agy-models`**: ask AGY which models it offers and add them to `/model`. It sends no prompt.
 - **`/agy-mode`**: `auto` (the start value), `default` or `plan`, for this Pi session. `plan` asks AGY to plan. It does not lock your files.
 
-When AGY asks for permission, Pi shows the action with **Reject once** first and **Allow once** second. Escape dismisses it. Unclear requests, and requests with nobody to answer, are cancelled.
+When AGY asks for permission, Pi shows the action with **Reject once** first
+and **Allow once** second. Escape dismisses it. Unclear requests, and requests
+with nobody to answer, are cancelled.
 
-## Limits
+## How it works
 
-- Text only, no images.
-- AGY gets your latest message, not Pi's system prompt, tools or earlier conversation. It remembers the running session. Changing the model or mode, moving in the session tree, cancelling, an error or a restart begins a new one that remembers nothing.
+AGY's licence only allows using it through the AGY CLI, so this extension
+doesn't try to be a Google model client. It starts the `agy` program you
+installed, unmodified, as `agy acp`, and talks to it over its standard input
+and output using the [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP) — the interface AGY offers to other apps. The extension speaks ACP to a
+local program and makes no network calls of its own: it calls no Google
+model API, and your AGY sign-in stays inside `agy`. AGY also gets only a short list of environment variables, not Pi's, so
+API keys in your environment aren't passed on. When a session ends, AGY and
+the programs it started are stopped, even if Pi is killed.
+
+[How it works in detail](docs/architecture.md) covers the turn flow, session
+behaviour and cleanup.
+
+Google's [Antigravity terms](https://antigravity.google/terms/), read on
+27 December 2026, permit wrapping the unmodified program with another
+interface through ACP. They prohibit using its credentials in other software,
+using it as a raw model proxy, and sharing an account between people. Terms
+change, and this is not legal advice. Your use of AGY remains subject to
+them, including how Google may use your conversations.
+
+### What AGY controls, not Pi
+
+AGY keeps its own agent loop and tools, so Pi's settings don't reach it:
+Pi's system prompt, Pi's tools, and Pi's permission or auto-mode settings
+have no effect on what AGY does. Which tools AGY has, what Auto, Default and
+Plan mean, and when AGY asks for permission are all dictated by the AGY CLI
+and your AGY settings. Pi can only ask you when AGY itself asks.
+
+> [!WARNING]
+> **AGY starts in Auto mode and can change files outside your project without
+> asking.** AGY runs its own tools as you, so nothing
+> in Pi sees or stops them — Pi can only relay a question when AGY chooses
+> to ask one. Use it in folders you trust, or run Pi in a container.
+> `/agy-mode default` uses AGY's own permission settings instead of Auto,
+> but some edits may still not ask.
+
+## Good To Know
+
+- **Images go over ACP, not as files.** Paste an image into Pi as usual and
+  it's sent to AGY as an ACP image block (PNG, JPEG, GIF or WebP), because
+  AGY advertises image support over ACP. Other image types are refused
+  before AGY starts. Whether a given AGY model describes the image well is
+  up to that model.
+- **AGY gets your latest message, not Pi's conversation.** Pi's system
+  prompt, tools and earlier messages aren't sent. That isn't AGY forgetting
+  you mid-chat: AGY remembers the running session, so follow-ups build on
+  what came before. Changing the model or mode, moving in the session tree,
+  cancelling, an error or a restart begins a new session that remembers
+  nothing — after one of those, repeat anything that still matters.
 - AGY reads instruction files such as `AGENTS.md` in the folder by itself.
 - The cost shows as zero because AGY does not report it. Your AGY plan's limits still apply.
-
-## With Pi Projects
-
-[Pi Projects](https://github.com/buildstacks-dev/pi-projects) can run a thread on AGY: ask for a model such as `agy/cli`. Nothing needs setting up.
-
-| AGY gets | AGY does not get |
-|---|---|
-| The coordinator's brief and the messages it passes on, word for word | The project's own instructions, saved memory and pinned-file list |
-| `AGENTS.md` and similar files, which it reads from the folder | The worktree notes: which branch it is on, and how the work will be merged |
-| The thread's folder as its working folder | Projects' tools for checklists, questions and background jobs |
-
-Pi workers get the right-hand column through Pi's system prompt and tools, which this extension does not send. If something there matters, say it in the task or put it in `AGENTS.md`. The thread shows a short title for each AGY tool call as it happens. If AGY reports a failure, the line is marked `(failed)`. Pi records these lines as thinking blocks, so they can appear in chat and saved logs, but only AGY's reply text is posted as the thread's report.
+- Pi shows a 1M-token context window for these models, but that number (and the 64K output limit beside it) is a Pi-side placeholder: neither `agy models` nor AGY's ACP session offers a context size to read, so AGY enforces its own real limits and Pi's context meter won't reflect them.
 
 ## Tested
 

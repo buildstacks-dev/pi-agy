@@ -132,13 +132,15 @@ export class NativeSession {
             reply(active() && (choice === 'allow_once' || choice === 'reject_once') ? options[choice] : undefined);
         }).catch(() => this.fail());
     }
-    async prompt(text, update, review) {
-        if (this.turn || !this.mode || !text.trim())
-            throw Error('Expected a ready AGY session and text');
+    async prompt(blocks, update, review) {
+        const hasText = blocks.some(b => b.type === 'text' && typeof b.text === 'string' && b.text.trim());
+        const hasImage = blocks.some(b => b.type === 'image' && typeof b.data === 'string' && b.data.length);
+        if (this.turn || !this.mode || (!hasText && !hasImage))
+            throw Error('Expected a ready AGY session and a prompt');
         const abort = new AbortController();
         this.turn = { update, review, abort };
         try {
-            const result = await this.wire.call('session/prompt', { sessionId: this.id, prompt: [{ type: 'text', text }] });
+            const result = await this.wire.call('session/prompt', { sessionId: this.id, prompt: blocks });
             if (this.questions.size)
                 throw Error('AGY ended a turn with unresolved permissions');
             return result;
