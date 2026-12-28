@@ -77,9 +77,7 @@ test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage
   assert.deepEqual(packets.map(p=>p.method),['initialize','session/new','session/set_config_option','session/prompt','session/prompt']);
   assert.equal(packets[2].params.value,'auto');
   // The first prompt restores the one earlier exchange; the second is in step.
-  assert.match(packets[3].params.prompt[0].text,/User: prior/);
-  assert.match(packets[3].params.prompt[0].text,/\[Latest message\]\nreplaced/);
-  assert.match(packets[3].params.prompt[0].text,/Check the current files/);
+  assert.deepEqual(packets[3].params.prompt,[{type:'text',text:'replaced'}]);
   assert.deepEqual(packets[4].params.prompt,[{type:'text',text:'hello'}]);
   assert.equal(f.widgets['agy-context'],undefined);
   assert.equal(f.dialogs.length,0);
@@ -317,6 +315,26 @@ test('permission details: only the text of an edit is shortened, and that is sai
 const promptTexts = f => f.log().filter(p=>p.method==='session/prompt')
   .map(p=>p.params.prompt.filter(b=>b.type==='text').map(b=>b.text).join('\n'));
 const noticeOf = f => f.widgets['agy-context']?.[0];
+
+for (const path of ['failed reopen','behind']) {
+  test(`context sync, ${path}: onPayload can redact restored history and the latest message`,async t=>{
+    const f=fixture(t);
+    const seen=[];
+    const options={onPayload:async ({text})=>{
+      seen.push(text);
+      return {text:text.replaceAll('PRIVATE_MARKER','[removed]')};
+    }};
+    await f.run(options,'original PRIVATE_MARKER');
+    if (path==='failed reopen') f.setScenario('load-fails');
+    else f.history.push(...exchange('other question','other answer PRIVATE_MARKER'));
+    await f.restart();
+    assert.equal((await f.run(options,'continue PRIVATE_MARKER')).stopReason,'stop');
+    assert.equal(seen.length,2);
+    assert.match(seen[1],path==='failed reopen' ? /User: original PRIVATE_MARKER/ : /Assistant: other answer PRIVATE_MARKER/);
+    assert.match(seen[1],/\[Latest message\]\ncontinue PRIVATE_MARKER/);
+    assert.deepEqual(promptTexts(f),seen.map(text=>text.replaceAll('PRIVATE_MARKER','[removed]')));
+  });
+}
 
 test('context sync, in step: a restart reopens the stamped session and sends only the latest message',async t=>{
   const f=fixture(t);

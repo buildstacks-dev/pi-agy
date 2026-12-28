@@ -250,10 +250,7 @@ export default function agyExtension(pi) {
                     images.push({ type: 'image', data: part.data, mimeType: part.mimeType });
                     return '';
                 }).filter(Boolean).join('\n');
-                const payload = { text };
-                const request = await options.onPayload?.(payload, model) ?? payload;
-                if (typeof request !== 'object' || !('text' in request) || typeof request.text !== 'string' ||
-                    (!request.text.trim() && !images.length))
+                if (!text.trim() && !images.length)
                     throw Error('Expected a text or image prompt');
                 signal?.throwIfAborted();
                 busy = owns = true;
@@ -261,7 +258,7 @@ export default function agyExtension(pi) {
                 // Work out what AGY is missing before anything is sent. Any failure
                 // here falls back to a new session with only the latest message; the
                 // user's message still goes to AGY either way.
-                let promptText = request.text;
+                let promptText = text;
                 let freshNotice;
                 const hadPrior = context.messages.slice(0, -1).some(m => m.role === 'user' || m.role === 'assistant');
                 let exchanges = [];
@@ -296,7 +293,7 @@ export default function agyExtension(pi) {
                             if (stamp.covered < piBefore) {
                                 const missed = buildCatchup(exchanges.slice(stamp.covered), false);
                                 if (missed.included)
-                                    promptText = catchupPrompt(missed, request.text, false);
+                                    promptText = catchupPrompt(missed, text, false);
                                 freshNotice = behindNotice(missed);
                                 // What this session missed earlier is still missing.
                                 liveNotice = [stamp.notice, freshNotice].filter(Boolean).join('\n') || undefined;
@@ -334,7 +331,7 @@ export default function agyExtension(pi) {
                                 const restored = buildCatchup(exchanges, true);
                                 const notice = newSessionNotice(restored, isCompacted(ctx));
                                 if (restored.included)
-                                    promptText = catchupPrompt(restored, request.text, true);
+                                    promptText = catchupPrompt(restored, text, true);
                                 liveNotice = freshNotice = notice;
                             }
                             catch {
@@ -343,6 +340,13 @@ export default function agyExtension(pi) {
                             }
                     }
                 }
+                signal?.throwIfAborted();
+                // Let Pi inspect and replace all outgoing text, including restored history.
+                const payload = { text: promptText };
+                const request = await options.onPayload?.(payload, model) ?? payload;
+                if (typeof request !== 'object' || !('text' in request) || typeof request.text !== 'string' ||
+                    (!request.text.trim() && !images.length))
+                    throw Error('Expected a text or image prompt');
                 signal?.throwIfAborted();
                 ctx.ui.setWorkingMessage('AGY…');
                 stream.push({ type: 'start', partial: message });
@@ -354,7 +358,7 @@ export default function agyExtension(pi) {
                     block.text += delta;
                     stream.push({ type: 'text_delta', contentIndex: message.content.length - 1, delta, partial: message });
                 }
-                const blocks = [...(promptText.trim() ? [{ type: 'text', text: promptText }] : []), ...images];
+                const blocks = [...(request.text.trim() ? [{ type: 'text', text: request.text }] : []), ...images];
                 if (client.sessionId && live)
                     pendingStamp = { sessionId: client.sessionId, turns: live.turns + 1, covered: piBefore + 1, notice: liveNotice };
                 const result = await client.prompt(blocks, update, review(ctx));
