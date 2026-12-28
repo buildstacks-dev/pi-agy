@@ -35,12 +35,16 @@ export class NativeSession {
   private questions = new Set<string | number>();
   private queue = Promise.resolve();
   private cancelTimer?: NodeJS.Timeout;
+  private counting = false;
+  private replayTurns = 0;
+  private replayLast?: 'user' | 'agent' | 'activity';
 
   constructor(binary: string, readonly cwd: string) {
     this.wire = new Wire(validate({ binary, cwd }), packet => this.receive(packet), () => this.fail());
   }
 
   get stopped() { return !!this.closing; }
+  get sessionId() { return this.id; }
   private fail() { void this.close().catch(() => {}); }
   close() {
     this.turn?.abort.abort();
@@ -63,7 +67,49 @@ export class NativeSession {
     const sessionId = session.sessionId;
     if (!sessionId || typeof sessionId !== 'string') throw Error('Missing AGY session ID');
     this.id = sessionId;
-    let list = session.configOptions;
+    return this.configure(session.configOptions, mode, model);
+  }
+
+  /** Reopen an earlier session and count its turns from the replay. AGY
+   * replays each user message, tool call and piece of reply text as one
+   * update. A turn can be text, tool, text, so a tool call never starts one.
+   * An image-only turn loses its user chunk: its reply then directly follows
+   * the previous reply. If it began with a tool call it can't be told apart
+   * and is missed, which makes the count short and starts a new session.
+   * Replay arrives while no prompt is active, so it never reaches Pi. */
+  async load(sessionId: string, mode: Mode, model?: string) {
+    const init = await this.wire.call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    if (init.protocolVersion !== 1) throw Error('ACP v1 required');
+    this.id = sessionId;
+    this.counting = true;
+    this.replayTurns = 0;
+    this.replayLast = undefined;
+    let session: Packet;
+    try {
+      session = await this.wire.call('session/load', { sessionId, cwd: this.cwd, mcpServers: [] });
+    } finally { this.counting = false; }
+    if (!Array.isArray(session.configOptions)) throw Error('Missing AGY session options');
+    const configured = await this.configure(session.configOptions, mode, model);
+    return { ...configured, turns: this.replayTurns };
+  }
+
+  private countReplay(update: Packet) {
+    const kind = update.sessionUpdate;
+    if (kind === 'user_message_chunk') {
+      this.replayTurns++;
+      this.replayLast = 'user';
+    } else if (kind === 'agent_message_chunk') {
+      if (!this.replayLast || this.replayLast === 'agent') this.replayTurns++;
+      this.replayLast = 'agent';
+    } else if (kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update') {
+      if (!this.replayLast) this.replayTurns++;
+      this.replayLast = 'activity';
+    }
+  }
+
+  private async configure(list: Packet[], mode: Mode, model?: string) {
+    const sessionId = this.id;
+    if (!sessionId) throw Error('Missing AGY session ID');
     const set = async (id: string, value: string) => {
       const result = await this.wire.call('session/set_config_option', { sessionId, configId: id, value });
       list = result.configOptions;
@@ -94,6 +140,7 @@ export class NativeSession {
     if (id === undefined) {
       if (!same || method !== 'session/update') return;
       const u = params.update;
+      if (this.counting) this.countReplay(u);
       if (this.mode && u.sessionUpdate === 'current_mode_update' && u.currentModeId !== this.mode) throw Error('AGY mode changed');
       if (this.mode && u.sessionUpdate === 'config_option_update') this.check(u.configOptions);
       if (turn && !turn.abort.signal.aborted && this.wire.awaitingReply) turn.update(u);

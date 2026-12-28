@@ -104,19 +104,29 @@ and your AGY settings. Pi can only ask you when AGY itself asks.
   AGY advertises image support over ACP. Other image types are refused
   before AGY starts. Whether a given AGY model describes the image well is
   up to that model.
-- **AGY gets your latest message, not Pi's conversation.** Pi's system
-  prompt, tools and earlier messages aren't sent. That isn't AGY forgetting
-  you mid-chat: AGY remembers the running session, so follow-ups build on
-  what came before. Changing the model or mode, moving in the session tree,
-  cancelling, an error or a restart begins a new session that remembers
-  nothing — after one of those, repeat anything that still matters.
+- **AGY keeps up with the chat as best it can.** Pi's system prompt and
+  tools are never sent. Each AGY reply carries a small stamp (the AGY
+  session ID and turn count, never sent to a model), so after a restart,
+  a model or mode change, Escape, moving in the session tree or a fork,
+  the extension reopens the same AGY session when it can. If AGY has
+  fallen behind — say you used another model for a while — the messages
+  it missed go with your next one. If it can't reopen, or has seen more
+  than this point in the chat, a new session gets your first message and
+  as many recent exchanges as fit in about 16,000 characters, with no
+  summaries. A notice on screen says what AGY was actually given, and
+  stays there while that session is in use; with `pi -p` it's the first
+  line of the reply. If restoring fails, your message still goes to AGY.
+  **If you used another model in the same chat, those messages may be
+  sent to Google when AGY catches up.**
 - AGY reads instruction files such as `AGENTS.md` in the folder by itself.
 - The cost shows as zero because AGY does not report it. Your AGY plan's limits still apply.
 - Pi shows a 1M-token context window for these models, but that number (and the 64K output limit beside it) is a Pi-side placeholder: neither `agy models` nor AGY's ACP session offers a context size to read, so AGY enforces its own real limits and Pi's context meter won't reflect them.
 
 ## Tested
 
-- macOS (Apple silicon) with Pi 1.12 and signed-in AGY 1.6.4.
+- macOS (Apple silicon) with Pi 1.12 and signed-in AGY 1.6.4, including
+  context restore after a restart, Escape, tree navigation, a fork and a
+  model switch.
 - Linux and Pi 1.11: the automated tests, which use a stand-in for AGY. A signed-in AGY has not been tested on Linux in this version.
 
 ## Develop
