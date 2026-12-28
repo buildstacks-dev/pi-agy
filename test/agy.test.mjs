@@ -63,6 +63,49 @@ test('normal Pi turn: only ACP, no hook, Auto before first prompt, stream, usage
   assert.equal(f.dialogs.length,0);
 });
 
+const network = {
+  HTTP_PROXY:'http://user:p%40ss@upper.invalid:1', HTTPS_PROXY:'http://upper.invalid:2', ALL_PROXY:'socks5h://upper.invalid:3', NO_PROXY:'localhost,.upper.invalid',
+  http_proxy:'http://lower.invalid:1', https_proxy:'http://lower.invalid:2', all_proxy:'socks5h://lower.invalid:3', no_proxy:'127.0.0.1,.lower.invalid',
+  SSL_CERT_FILE:'/sample/ssl.pem', SSL_CERT_DIR:'/sample/certs', CURL_CA_BUNDLE:'/sample/curl.pem',
+  REQUESTS_CA_BUNDLE:'/sample/requests.pem', GIT_SSL_CAINFO:'/sample/git.pem', NODE_EXTRA_CA_CERTS:'/sample/node.pem',
+};
+const secrets = {MADE_UP_API_KEY:'not-for-agy', MADE_UP_TOKEN:'not-for-agy', SSH_AUTH_SOCK:'/sample/agent.sock'};
+const fixed = '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin';
+
+// Sets variables for one test; undefined unsets. The fake AGY reports what came through the watchdog.
+async function received(t, vars) {
+  const before = Object.fromEntries(Object.keys(vars).map(name=>[name,process.env[name]]));
+  const apply = values => { for (const [name,value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  } };
+  t.after(()=>apply(before));
+  const f=fixture(t,'environment');
+  apply(vars);
+  assert.equal((await f.run()).stopReason,'stop');
+  const [{env},{values}]=f.log();
+  return {names:env, values};
+}
+
+test('PATH, proxy and certificate settings reach AGY unchanged, and nothing else does',async t=>{
+  const PATH=`/sample/home/.local/bin:/bin:/sample/with space:/opt/homebrew/bin:/usr/local/bin:/usr/bin`;
+  const {names,values}=await received(t,{...network,...secrets,PATH});
+  assert.deepEqual(values,{...network,PATH});
+  const allowed=['HOME','PATH','LANG','SSH_CONNECTION','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS',...Object.keys(network),
+    '__CF_USER_TEXT_ENCODING']; // macOS adds the last one to every process
+  assert.deepEqual(names.filter(name=>!allowed.includes(name)),[]);
+  for (const name of Object.keys(secrets)) assert(!names.includes(name),name);
+});
+
+test('unset proxy and certificate settings are absent; empty and relative PATH entries are dropped',async t=>{
+  const unset=Object.fromEntries(Object.keys(network).map(name=>[name,undefined]));
+  const {values}=await received(t,{...unset,PATH:':/sample/first::.:node_modules/.bin:../up:~/bin:/usr/bin:/sample/last:'});
+  assert.deepEqual(values,{PATH:'/sample/first:/usr/bin:/sample/last:/usr/local/bin:/opt/homebrew/bin:/bin'});
+});
+
+for (const PATH of [undefined,'']) test(`${PATH === undefined ? 'a missing' : 'an empty'} PATH falls back to the fixed folders`,async t=>{
+  assert.equal((await received(t,{PATH})).values.PATH,fixed);
+});
+
 test('Projects gets one line per call, including late failure, separate from reply text',async t=>{
   const f=fixture(t,'activity');
   const result=await f.run();

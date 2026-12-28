@@ -111,10 +111,24 @@ So closing Pi, or Pi dying, does not leave an `agy` running behind you.
 
 ## What the extension sends AGY, and what it doesn't
 
-AGY is started with a short, fixed environment — `HOME`, a fixed `PATH`,
-`LANG`, and on Linux the session-bus variables it needs to find your sign-in
-(plus `SSH_CONNECTION`, which AGY uses to select its headless profile). Pi's
-environment, including any API keys in it, is not inherited.
+AGY is started with an explicit list of environment variables: `HOME`,
+`PATH`, `LANG`, proxy and certificate settings if you have them, and on Linux
+the session-bus variables it needs to find your sign-in (plus
+`SSH_CONNECTION`, which AGY uses to select its headless profile). The
+[README](../README.md#what-agy-gets-from-your-environment) names them all.
+Anything not on the list, including API keys, tokens and `SSH_AUTH_SOCK`, is
+not passed on.
+
+`PATH` is yours, minus empty and relative entries, because those would let
+the project folder supply programs. `/usr/local/bin`, `/opt/homebrew/bin`,
+`/usr/bin` and `/bin` are added at the end if missing.
+
+`environment()` in `src/launch.ts` builds the list, and it runs twice: in Pi
+to start the watchdog, then in the watchdog to start AGY. A variable has to be
+on the list to survive both steps.
+
+This is not a security boundary. AGY runs as you and can still read files in
+your home folder, including saved logins.
 
 And the boundary the whole design rests on: the extension speaks ACP to a
 local program and nothing else. It makes no network calls, calls no Google
@@ -145,5 +159,5 @@ handshake — so there's nothing to work around.
 | [src/native.ts](../src/native.ts) | One ACP session: handshake, mode/model confirmation, prompts, permission replies. |
 | [src/wire.ts](../src/wire.ts) | JSON-RPC transport to the watchdog; timeouts and limits. |
 | [src/watchdog.ts](../src/watchdog.ts) | Owns the `agy` process group; cleans it up when Pi dies. |
-| [src/launch.ts](../src/launch.ts) | Validates the `agy` binary and builds its restricted environment. |
+| [src/launch.ts](../src/launch.ts) | Validates the `agy` binary and builds the environment AGY gets. |
 | [src/permission.ts](../src/permission.ts) | Picks allow/reject option IDs by kind; trims oversized permission prompts. |
