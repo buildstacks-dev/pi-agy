@@ -88,11 +88,14 @@ async function received(t, vars) {
 
 test('PATH, proxy and certificate settings reach AGY unchanged, and nothing else does',async t=>{
   const PATH=`/sample/home/.local/bin:/bin:/sample/with space:/opt/homebrew/bin:/usr/local/bin:/usr/bin`;
-  const {names,values}=await received(t,{...network,...secrets,PATH});
+  const {names,values}=await received(t,{...network,...secrets,PATH,
+    SSH_CONNECTION:'192.0.2.1 1234 192.0.2.2 22', XDG_RUNTIME_DIR:'/sample/run', DBUS_SESSION_BUS_ADDRESS:'unix:path=/sample/bus',
+  });
   assert.deepEqual(values,{...network,PATH});
-  const allowed=['HOME','PATH','LANG','SSH_CONNECTION','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS',...Object.keys(network),
-    '__CF_USER_TEXT_ENCODING']; // macOS adds the last one to every process
-  assert.deepEqual(names.filter(name=>!allowed.includes(name)),[]);
+  const expected=['HOME','PATH','LANG','SSH_CONNECTION',...Object.keys(network)];
+  // macOS can add this variable at process startup.
+  const injected = process.platform === 'darwin' ? ['__CF_USER_TEXT_ENCODING'] : [];
+  assert.deepEqual(names.filter(name=>!injected.includes(name)).sort(),expected.sort());
   for (const name of Object.keys(secrets)) assert(!names.includes(name),name);
 });
 
