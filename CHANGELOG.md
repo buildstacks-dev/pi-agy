@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.2.0-beta.2] - 2026-12-28
+
 - Send pasted images to AGY as ACP image blocks, not just text.
 - Keep AGY in step with the Pi chat: replies stamp the AGY session ID and
   turn count into the Pi session, so AGY sessions reopen after a restart,
