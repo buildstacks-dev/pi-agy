@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { permissionDetails } from '../dist/src/permission.js';
+import { behindNotice, buildCatchup } from '../dist/src/context.js';
 import extension from '../dist/extensions/agy.js';
 
 function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
@@ -16,7 +17,7 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
   process.env.PI_AGY_BIN = binary;
   process.env.SYNTHETIC_API_KEY = 'not-for-agy';
   process.env.PI_CODING_AGENT_DIR = cwd;
-  const hooks = {}, commands = {}, dialogs = [], working = [], events = [], notices = [], statuses = {}, widgets = {};
+  const hooks = {}, commands = {}, dialogs = [], working = [], events = [], notices = [], statuses = {}, widgets = {}, descriptions = {};
   // The Pi session as the extension sees it: branch entries (for stamps) and
   // the conversation, which grows by one exchange per run like a real chat.
   const entries = [], history = [{role:'user',content:'prior'}, {role:'assistant',content:[]}];
@@ -28,7 +29,7 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
       dialogs.push({title,options,config});
       return answer(config.signal);
     } } };
-  const register = () => extension({ on:(name,fn)=>hooks[name]=fn, registerCommand:(name,command)=>commands[name]=command.handler,
+  const register = () => extension({ on:(name,fn)=>hooks[name]=fn, registerCommand:(name,command)=>{ commands[name]=command.handler; descriptions[name]=command.description; },
     appendEntry:(customType,data)=>entries.push({type:'custom',customType,data}),
     registerProvider(name,config){ assert.equal(name,'agy'); provider=config; } });
   register();
@@ -57,7 +58,7 @@ function fixture(t, scenario = 'normal', answer = () => 'Allow once') {
     rmSync(cwd,{recursive:true,force:true});
     delete process.env.PI_AGY_BIN; delete process.env.SYNTHETIC_API_KEY; delete process.env.PI_CODING_AGENT_DIR;
   });
-  return {ctx,run,log,dialogs,working,commands,hooks,events,notices,statuses,widgets,entries,history,restart,
+  return {ctx,run,log,dialogs,working,commands,hooks,events,notices,statuses,widgets,descriptions,entries,history,restart,
     cwd, setScenario:s=>writeFileSync(`${cwd}/scenario`,s), ids:()=>provider.models.map(m=>m.id)};
 }
 
@@ -413,6 +414,137 @@ test('context sync, no screen: the notice is the first line of the reply',async 
   const text=result.content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
   assert.equal(text.split('\n')[0],"AGY started a new session with only your latest message. It can't see anything above.");
   assert.match(text,/Ready ✓/);
+});
+
+const exchange = (question, answer) => [{role:'user',content:question},{role:'assistant',content:[{type:'text',text:answer}]}];
+const newSessions = f => f.log().filter(p=>p.method==='session/new').length;
+
+test('context sync, newest exchange too long: it is cut, marked and named in the notice, never skipped',async t=>{
+  const f=fixture(t);
+  f.history.length=0;
+  for (let i=0;i<5;i++) f.history.push(...exchange(`Q-${i}`,`short ${i}`));
+  f.history.push(...exchange('NEWEST',`${'z'.repeat(17000)} THE-END`));
+  assert.equal((await f.run({},'continue')).stopReason,'stop');
+  const sent=promptTexts(f).at(-1);
+  assert.match(sent,/User: Q-0/);
+  assert.match(sent,/User: NEWEST/);
+  assert.match(sent,/middle of this exchange left out/);
+  assert.match(sent,/THE-END/);
+  assert(sent.length < 16500);
+  assert.equal(noticeOf(f),'AGY started a new session. It has your first message and the last exchange. 4 exchanges in between were left out. The most recent one was too long, so its middle was left out.');
+});
+
+test('catch-up: recent exchanges are an unbroken run, and a long first message never forces a cut',()=>{
+  const make=(...sizes)=>sizes.map((n,i)=>({user:`#${i} ${'x'.repeat(n)}`,lines:[]}));
+  const gap=buildCatchup(make(10,10,900,10,10),true,500);
+  assert.deepEqual([...gap.text.matchAll(/#(\d)/g)].map(m=>m[1]),['0','3','4']);
+  assert.deepEqual([gap.includedFirst,gap.recent,gap.omitted,gap.cut],[true,2,2,false]);
+  const longFirst=buildCatchup(make(400,300),true,500);
+  assert.deepEqual([longFirst.includedFirst,longFirst.recent,longFirst.omitted,longFirst.cut],[false,1,1,false]);
+  const only=buildCatchup(make(900),false,500);
+  assert(only.cut && only.text.length<=500);
+  assert.equal(behindNotice(only),'AGY was missing 1 exchange. It now has them. The most recent one was too long, so its middle was left out.');
+  assert.equal(buildCatchup([],true).included,0);
+});
+
+test('context sync, compaction: an older stamp is not trusted, and the notice says AGY has a summary',async t=>{
+  for (const restart of [true,false]) {
+    const f=fixture(t);
+    for (let i=0;i<4;i++) await f.run({},`turn ${i}`);
+    f.entries.push({type:'compaction',summary:'SUMMARY'});
+    f.history.length=0;
+    f.history.push({role:'user',content:'SUMMARY'});
+    // Enough later turns that the old count would look as if AGY were just behind.
+    for (let i=0;i<6;i++) f.history.push(...exchange(`OTHER-${i}`,'answer'));
+    await f.hooks.session_compact();
+    if (restart) await f.restart();
+    assert.equal((await f.run({},'back')).stopReason,'stop');
+    const sent=promptTexts(f).at(-1);
+    assert.match(sent,/SUMMARY/);
+    for (let i=0;i<6;i++) assert.match(sent,new RegExp(`OTHER-${i}`));
+    assert.equal(newSessions(f),2);
+    assert.match(noticeOf(f),/Pi compacted this chat, so AGY has Pi's summary/);
+    // A stamp made after the compaction is good again.
+    await f.restart();
+    await f.run({},'and on');
+    assert.equal(newSessions(f),2);
+    assert.equal(promptTexts(f).at(-1),'and on');
+  }
+});
+
+test('context sync, notice stays: a complete later catch-up does not hide what is still missing',async t=>{
+  const f=fixture(t);
+  f.history.length=0;
+  for (let i=0;i<12;i++) f.history.push(...exchange(`Q-${i} ${'x'.repeat(2000)}`,'reply'));
+  await f.run({},'one');
+  const first=noticeOf(f);
+  assert.match(first,/left out/);
+  f.history.push(...exchange('other question','other answer'));
+  await f.restart();
+  await f.run({},'two');
+  assert.equal(newSessions(f),1);
+  assert.equal(noticeOf(f),first);
+  // A second gap is added below the first, and both survive a restart.
+  for (let i=0;i<10;i++) f.history.push(...exchange(`OTHER-${i} ${'y'.repeat(2000)}`,'reply'));
+  await f.restart();
+  await f.run({},'three');
+  await f.restart();
+  await f.run({},'four');
+  assert.equal(newSessions(f),1);
+  assert.equal(f.widgets['agy-context'].length,2);
+  assert.equal(f.widgets['agy-context'][0],first);
+  assert.match(f.widgets['agy-context'][1],/^AGY was missing 10 exchanges\./);
+});
+
+test('context sync, Escape or shutdown while reopening stops at once and starts nothing else',async t=>{
+  for (const how of ['escape','shutdown']) {
+    const f=fixture(t);
+    await f.run({},'one');
+    await f.restart();
+    f.setScenario('load-hang');
+    const controller=new AbortController();
+    const turn=f.run({signal:controller.signal},'two');
+    await until(()=>f.log().some(p=>p.method==='session/load'));
+    const started=Date.now();
+    if (how==='escape') controller.abort(); else await f.hooks.session_shutdown();
+    assert.equal((await turn).stopReason,how==='escape'?'aborted':'error');
+    assert(Date.now()-started < 3000);
+    assert.equal(newSessions(f),1);
+    // The stopped message never reached AGY, so it goes with the next one.
+    f.setScenario('normal');
+    assert.equal((await f.run({},'three')).stopReason,'stop');
+    assert.match(promptTexts(f).at(-1),/User: two[^]*\[Latest message\]\nthree/);
+    assert.equal(newSessions(f),1);
+  }
+});
+
+test('context sync, unconfirmed cleanup while reopening: no second AGY is started, then or later',async t=>{
+  const f=fixture(t);
+  await f.run({},'one');
+  await f.restart();
+  f.setScenario('load-orphan');
+  for (const message of ['two','three']) {
+    const result=await f.run({},message);
+    assert.equal(result.stopReason,'error');
+    assert.match(result.errorMessage,/cleanup unconfirmed/);
+  }
+  assert.equal(newSessions(f),1);
+  assert.equal(f.log().filter(p=>p.method==='initialize').length,2);
+  // Let the fixture close: this extension instance rightly refuses to.
+  f.hooks.session_shutdown=async()=>{};
+});
+
+test('/agy-mode says it keeps the conversation, and does',async t=>{
+  const f=fixture(t);
+  await f.run({},'one');
+  let title;
+  f.ctx.ui.select=async text=>{ title=text; return 'plan'; };
+  await f.commands['agy-mode']('',f.ctx);
+  assert.match(title,/keeps the conversation/);
+  assert.match(f.descriptions['agy-mode'],/keeps the conversation/);
+  await f.run({},'two');
+  assert.equal(newSessions(f),1);
+  assert.equal(promptTexts(f).at(-1),'two');
 });
 
 test('a program that is not agy, or is missing, is refused before anything starts',async t=>{

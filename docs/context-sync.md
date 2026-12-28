@@ -53,11 +53,17 @@ This covers what you and the models wrote, with one line for each tool call. It 
 
 We also tell AGY to check the files first. Going back in the Pi chat doesn't undo changes to files, so they may be newer than the conversation.
 
+If the most recent exchange is too long on its own, we keep its start and end, mark the cut, and say so in the notice. We never skip it for older ones.
+
 The same limit applies when AGY is behind. If the missed messages don't all fit, we stay in the same AGY session and send the most recent ones. The notice says how many were left out.
+
+### After Pi compacts the chat
+
+Compaction replaces Pi's older messages with a summary, so a turn count saved before it no longer points at the right place. The next message starts a new AGY session with Pi's summary and the recent exchanges, and the notice says so.
 
 ## What we don't do
 
-We don't write summaries. That would need another model, which adds cost and delay, and a summary can be wrong. If something important was left out, tell AGY again or put it in `AGENTS.md`.
+We don't write summaries of our own. That would need another model, which adds cost and delay, and a summary can be wrong. If something important was left out, tell AGY again or put it in `AGENTS.md`.
 
 ## Good to know
 

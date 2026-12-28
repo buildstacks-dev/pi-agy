@@ -115,9 +115,11 @@ whose user chunk AGY does not replay. Then:
   exchanges as fit in the same limit, in the same prompt as the latest
   message — what each side wrote, one line per tool call, no tool results,
   thinking or older images, and no summaries. AGY is told to check the
-  files first, because going back in Pi doesn't undo file changes.
-- **Can't reopen** (no stamp, or AGY no longer has the session): a new
-  session, as above.
+  files first, because going back in Pi doesn't undo file changes. If
+  the newest exchange is too long on its own, its middle is cut and marked.
+- **Can't reopen** (no stamp, Pi compacted the chat after the stamp, or
+  AGY no longer has the session): a new session, as above. After a
+  compaction, Pi's summary takes the place of the first message.
 
 Changing the model or mode reopens the same session and sets the new
 values there; AGY confirms them as usual.
@@ -127,7 +129,8 @@ built from what was actually sent stays on screen above the editor in
 the TUI. Where there is no screen (`pi -p`, Projects), it's the first line
 of the reply instead. Any failure while reopening or restoring falls back
 to sending the latest message on its own — restoring context must never
-stop a message reaching AGY. The full design, with the reasoning and the
+stop a message reaching AGY. The one exception is safety: if the old AGY
+process can't be confirmed gone, no second one is started. The full design, with the reasoning and the
 AGY behaviour it relies on, is in [context-sync.md](context-sync.md).
 
 ## Processes and cleanup

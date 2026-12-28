@@ -1,6 +1,7 @@
 // Pure helpers for restoring Pi conversation context into an AGY session.
-// No summaries: exchanges are copied as written, one line per tool call,
-// without tool results, thinking or image data.
+// No summaries: exchanges are copied as written (only a newest one that is too
+// long loses its middle), one line per tool call, without tool results,
+// thinking or image data.
 function textOf(content) {
     if (typeof content === 'string')
         return { text: content, image: false };
@@ -47,25 +48,50 @@ export function renderExchange(exchange) {
     return [`User: ${exchange.user}`, ...exchange.lines.map(line => `Assistant: ${line}`)].join('\n');
 }
 export const CATCHUP_LIMIT = 16000;
-/** Pick the first exchange (new sessions only) plus as many recent exchanges
- * as fit in the limit. Nothing is rewritten or summarised. */
+/** Keep the start (what was asked) and the end (where it finished). */
+function cutMiddle(text, limit) {
+    const marker = `\n[… middle of this exchange left out: ${text.length} characters in full …]\n`;
+    const half = Math.max(0, Math.floor((limit - marker.length) / 2));
+    // Don't leave half of a surrogate pair on either side of the cut.
+    const head = text.slice(0, half).replace(/[\uD800-\uDBFF]$/, '');
+    const tail = text.slice(text.length - half).replace(/^[\uDC00-\uDFFF]/, '');
+    return head + marker + tail;
+}
+/** Pick the most recent exchange, the first one (new sessions only) and then
+ * an unbroken run of recent exchanges back from the newest, while they fit.
+ * Nothing is summarised; only a newest exchange that is too long is cut. */
 export function buildCatchup(exchanges, includeFirst, limit = CATCHUP_LIMIT) {
     const rendered = exchanges.map(renderExchange);
+    const last = rendered.length - 1;
     const chosen = new Set();
     let used = 0;
-    let includedFirst = false;
-    if (includeFirst && rendered.length && rendered[0].length <= limit) {
-        chosen.add(0);
-        used += rendered[0].length;
-        includedFirst = true;
-    }
     let recent = 0;
-    for (let i = rendered.length - 1; i >= (includedFirst ? 1 : 0); i--) {
-        if (used + rendered[i].length > limit)
-            continue;
-        chosen.add(i);
-        used += rendered[i].length;
-        recent++;
+    let cut = false;
+    let includedFirst = false;
+    if (last >= 0) {
+        // Leave room for the first exchange unless it would take over half.
+        const first = includeFirst && last > 0 ? rendered[0].length : 0;
+        const room = first <= limit / 2 ? limit - first : limit;
+        if (rendered[last].length > room) {
+            rendered[last] = cutMiddle(rendered[last], room);
+            cut = true;
+        }
+        chosen.add(last);
+        used = rendered[last].length;
+        recent = 1;
+        if (first && used + first <= limit) {
+            chosen.add(0);
+            used += first;
+            includedFirst = true;
+        }
+        for (let i = last - 1; i >= (includedFirst ? 1 : 0); i--) {
+            // Stop at the first gap, so "the last N exchanges" is always true.
+            if (used + rendered[i].length > limit)
+                break;
+            chosen.add(i);
+            used += rendered[i].length;
+            recent++;
+        }
     }
     const picked = [...chosen].sort((a, b) => a - b);
     return {
@@ -75,6 +101,7 @@ export function buildCatchup(exchanges, includeFirst, limit = CATCHUP_LIMIT) {
         recent,
         omitted: exchanges.length - chosen.size,
         total: exchanges.length,
+        cut,
     };
 }
 export function catchupPrompt(catchup, latest, restored) {
@@ -83,22 +110,32 @@ export function catchupPrompt(catchup, latest, restored) {
         : 'The messages below happened while this AGY session was not in use and are restored for context. Check the current files before relying on them: files on disk may be newer than this conversation.';
     return `${intro}\n\n${catchup.text}\n\n[Latest message]\n${latest}`;
 }
-/** Notice wording is derived only from what was actually included. */
-export function newSessionNotice(catchup) {
+const count = (n) => `${n} ${n === 1 ? 'exchange' : 'exchanges'}`;
+const were = (n) => n === 1 ? 'was' : 'were';
+const lastOf = (n) => n === 1 ? 'the last exchange' : `the last ${n} exchanges`;
+const shortened = ' The most recent one was too long, so its middle was left out.';
+/** Notice wording is derived only from what was actually included. After Pi
+ * compacts a chat, its first exchange is Pi's summary, not the first message. */
+export function newSessionNotice(catchup, compacted = false) {
     if (!catchup || catchup.total === 0)
         return undefined;
-    if (catchup.included === 0)
+    const { included, includedFirst, recent, omitted, cut } = catchup;
+    if (included === 0)
         return "AGY started a new session with only your latest message. It can't see anything above.";
-    if (catchup.omitted === 0)
-        return undefined;
-    if (catchup.includedFirst && catchup.recent > 0)
-        return `AGY started a new session. It has your first message and the last ${catchup.recent} exchanges. ${catchup.omitted} exchanges in between were left out.`;
-    if (catchup.includedFirst)
-        return `AGY started a new session. It has your first message. ${catchup.omitted} exchanges were left out.`;
-    return `AGY started a new session. It has the last ${catchup.recent} exchanges. ${catchup.omitted} earlier exchanges were left out.`;
+    const tail = cut ? shortened : '';
+    if (omitted === 0) {
+        if (compacted)
+            return `AGY started a new session. Pi compacted this chat, so AGY has Pi's summary in place of the older messages.${tail}`;
+        return cut ? `AGY started a new session. It has every earlier exchange.${tail}` : undefined;
+    }
+    if (includedFirst)
+        return `AGY started a new session. It has ${compacted ? "Pi's summary of the older messages" : 'your first message'} and ${lastOf(recent)}. ${count(omitted)} in between ${were(omitted)} left out.${tail}`;
+    return `AGY started a new session. It has ${lastOf(recent)}. ${omitted} earlier ${omitted === 1 ? 'exchange was' : 'exchanges were'} left out.${tail}`;
 }
 export function behindNotice(catchup) {
-    if (catchup.omitted === 0)
+    const { recent, omitted, total, cut } = catchup;
+    if (omitted === 0 && !cut)
         return undefined;
-    return `AGY was missing ${catchup.total} exchanges. It now has the last ${catchup.recent} of them; ${catchup.omitted} were left out.`;
+    const has = omitted === 0 ? 'It now has them.' : `It now has the last ${recent} of them; ${omitted} ${were(omitted)} left out.`;
+    return `AGY was missing ${count(total)}. ${has}${cut ? shortened : ''}`;
 }

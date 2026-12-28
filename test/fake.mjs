@@ -55,6 +55,9 @@ for await (const line of createInterface({input:process.stdin})) {
     response(id,{sessionId,configOptions:configOptions()});
   }
   else if (method === 'session/load') {
+    if (scenario === 'load-hang') continue;
+    // Losing the watchdog means nobody can confirm that AGY is gone.
+    if (scenario === 'load-orphan') { process.kill(process.ppid,'SIGKILL'); process.exit(3); }
     const turns = scenario === 'load-fails' ? undefined : readStore(params.sessionId);
     if (!turns) { send({id,error:{code:-32002,message:'Session not found'}}); continue; }
     sessionId = params.sessionId;

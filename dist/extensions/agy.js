@@ -62,6 +62,8 @@ function review(ctx) {
 export default function agyExtension(pi) {
     let mode = 'auto';
     let client;
+    // A stamped session still being reopened; it becomes the client if it is in step.
+    let opening;
     let selected;
     let turn;
     let busy = false;
@@ -75,6 +77,10 @@ export default function agyExtension(pi) {
             const entries = ctx.sessionManager.getBranch();
             for (let i = entries.length - 1; i >= 0; i--) {
                 const entry = entries[i];
+                // Compaction rewrites the message list, so a count of covered turns
+                // taken before it no longer points at the right place.
+                if (entry.type === 'compaction')
+                    return undefined;
                 if (entry.type !== 'custom' || entry.customType !== 'agy-context')
                     continue;
                 const data = entry.data;
@@ -88,6 +94,9 @@ export default function agyExtension(pi) {
         catch { /* no usable stamp */ }
         return undefined;
     }
+    function isCompacted(ctx) {
+        return ctx.sessionManager.getBranch().some(entry => entry.type === 'compaction');
+    }
     function appendStamp(stamp) {
         try {
             pi.appendEntry('agy-context', stamp);
@@ -96,10 +105,13 @@ export default function agyExtension(pi) {
     }
     function showNotice(ctx) {
         if (ctx.mode === 'tui')
-            ctx.ui.setWidget('agy-context', liveNotice ? [liveNotice] : undefined);
+            ctx.ui.setWidget('agy-context', liveNotice?.split('\n'));
     }
     async function reset() {
         const owner = client;
+        const candidate = opening;
+        opening = undefined;
+        await candidate?.close();
         await owner?.close();
         if (client === owner)
             client = undefined;
@@ -118,6 +130,7 @@ export default function agyExtension(pi) {
     });
     pi.on('session_shutdown', reset);
     pi.on('session_tree', reset);
+    pi.on('session_compact', reset);
     // Only consume a foreground agent turn. Never execute background summaries,
     // titles, compaction jobs or other extensions' model requests as CLI tasks.
     pi.on('turn_start', (_, ctx) => { turn = ctx.model?.provider === 'agy' ? ctx : undefined; });
@@ -131,7 +144,7 @@ export default function agyExtension(pi) {
         const ctx = turn;
         turn = undefined;
         const { signal } = options;
-        const abort = () => client?.cancel();
+        const abort = () => (opening ?? client)?.cancel();
         let events = Promise.resolve();
         let ended = false;
         let text;
@@ -260,41 +273,47 @@ export default function agyExtension(pi) {
                     !live || live.covered !== piBefore))
                     await reset();
                 if (!client) {
-                    let reopened = false;
-                    if (exchangesOk)
+                    const stamp = exchangesOk ? readStamp(ctx) : undefined;
+                    if (stamp) {
+                        const candidate = opening = new NativeSession(binary(), ctx.cwd);
                         try {
-                            const stamp = readStamp(ctx);
-                            if (stamp) {
-                                const candidate = new NativeSession(binary(), ctx.cwd);
-                                try {
-                                    const loaded = await candidate.load(stamp.sessionId, mode, model.id === 'cli' ? undefined : model.id);
-                                    // A short count means AGY shortened or lost its history; a
-                                    // long one means it is ahead of this point in the Pi chat.
-                                    if (loaded.turns !== stamp.turns || stamp.covered > piBefore)
-                                        throw Error('AGY session out of step');
-                                    client = candidate;
-                                    selected = model.id;
-                                    live = { covered: stamp.covered, turns: loaded.turns };
-                                    liveNotice = stamp.notice;
-                                    ctx.ui.setStatus('agy', `AGY · ${modes[mode]} · ${clean(loaded.model)}`);
-                                    if (stamp.covered < piBefore) {
-                                        const missed = buildCatchup(exchanges.slice(stamp.covered), false);
-                                        if (missed.included)
-                                            promptText = catchupPrompt(missed, request.text, false);
-                                        liveNotice = freshNotice = behindNotice(missed);
-                                    }
-                                    reopened = true;
-                                }
-                                catch (error) {
-                                    try {
-                                        await candidate.close();
-                                    }
-                                    catch { /* already gone */ }
-                                    throw error;
-                                }
+                            const loaded = await candidate.load(stamp.sessionId, mode, model.id === 'cli' ? undefined : model.id);
+                            // A short count means AGY shortened or lost its history; a
+                            // long one means it is ahead of this point in the Pi chat.
+                            if (loaded.turns !== stamp.turns || stamp.covered > piBefore)
+                                throw Error('AGY session out of step');
+                            if (opening !== candidate)
+                                throw Error('AGY session closed');
+                            client = candidate;
+                            selected = model.id;
+                            live = { covered: stamp.covered, turns: loaded.turns };
+                            liveNotice = stamp.notice;
+                            ctx.ui.setStatus('agy', `AGY · ${modes[mode]} · ${clean(loaded.model)}`);
+                            if (stamp.covered < piBefore) {
+                                const missed = buildCatchup(exchanges.slice(stamp.covered), false);
+                                if (missed.included)
+                                    promptText = catchupPrompt(missed, request.text, false);
+                                freshNotice = behindNotice(missed);
+                                // What this session missed earlier is still missing.
+                                liveNotice = [stamp.notice, freshNotice].filter(Boolean).join('\n') || undefined;
                             }
                         }
-                        catch { /* can't reopen: start a new session below */ }
+                        catch {
+                            // Can't reopen: start a new session below, but only once this
+                            // one is confirmed gone. Otherwise keep it as the client, so
+                            // no turn can start a second AGY beside it.
+                            client = candidate;
+                            await candidate.close();
+                            client = undefined;
+                            signal?.throwIfAborted();
+                            if (opening !== candidate)
+                                throw Error('AGY session closed');
+                        }
+                        finally {
+                            if (opening === candidate)
+                                opening = undefined;
+                        }
+                    }
                     if (!client) {
                         ctx.ui.setWorkingMessage('Starting AGY…');
                         client = new NativeSession(binary(), ctx.cwd);
@@ -306,12 +325,13 @@ export default function agyExtension(pi) {
                             liveNotice = freshNotice = hadPrior
                                 ? "AGY started a new session with only your latest message. It can't see anything above." : undefined;
                         }
-                        else if (!reopened)
+                        else
                             try {
                                 const restored = buildCatchup(exchanges, true);
+                                const notice = newSessionNotice(restored, isCompacted(ctx));
                                 if (restored.included)
                                     promptText = catchupPrompt(restored, request.text, true);
-                                liveNotice = freshNotice = newSessionNotice(restored);
+                                liveNotice = freshNotice = notice;
                             }
                             catch {
                                 liveNotice = freshNotice = hadPrior
@@ -413,10 +433,10 @@ export default function agyExtension(pi) {
                 await discovery.close();
             }
         } });
-    pi.registerCommand('agy-mode', { description: 'AGY mode: auto, default or plan (starts fresh)', async handler(args, ctx) {
+    pi.registerCommand('agy-mode', { description: 'AGY mode: auto, default or plan (keeps the conversation)', async handler(args, ctx) {
             if (busy)
                 throw Error('Stop the current AGY turn first');
-            const next = args.trim() || await ctx.ui.select('AGY mode · starts a fresh conversation', Object.keys(modes));
+            const next = args.trim() || await ctx.ui.select('AGY mode · keeps the conversation', Object.keys(modes));
             if (!next)
                 return;
             if (!Object.hasOwn(modes, next))
